@@ -1,0 +1,62 @@
+name: Self-hosted runner smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    timeout-minutes: 10
+    container: ubuntu:24.04
+    steps:
+      - name: Validate Linux container
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -f /etc/os-release
+          . /etc/os-release
+          test "$ID" = ubuntu
+          test "$VERSION_ID" = 24.04
+          test -w "$RUNNER_TEMP"
+          echo "Linux container smoke PASS"
+  windows:
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    timeout-minutes: 10
+    steps:
+      - name: Validate Windows native runner
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not [Environment]::Is64BitOperatingSystem) {
+              throw 'Expected x64 Windows'
+          }
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+              throw 'Runner must not be an administrator'
+          }
+          if (-not (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) {
+              throw 'RUNNER_TEMP is missing'
+          }
+          $probe = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString() + '.tmp')
+          try {
+              [IO.File]::WriteAllText($probe, 'smoke')
+              if ([IO.File]::ReadAllText($probe) -ne 'smoke') {
+                  throw 'Temporary workspace validation failed'
+              }
+          } finally {
+              if (Test-Path -LiteralPath $probe) {
+                  Remove-Item -LiteralPath $probe -ErrorAction Stop
+              }
+          }
+          Write-Output 'Windows non-administrative runner smoke PASS'
