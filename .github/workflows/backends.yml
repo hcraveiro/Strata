@@ -1,67 +1,44 @@
-name: Backend compile checks
-
-# Compile and link every engine backend with a pinned toolchain, without a GPU: nothing is run, so a call into a kernel that only
-# exists for another backend (or an API a toolkit version dropped) fails here instead of on a user's machine.  Hardware runs are separate.
-#   CUDA 12.9 and 13.0   nvidia/cuda devel container   target strata (no MMQ, the default) (CMake preset cuda-compile)
-#   HIP (ROCm 7.2)       rocm/dev container            target strata                      (CMake preset hip-compile)
-#   SYCL (oneAPI 2026.1) ubuntu + Intel's apt repo     target strata of engine/sycl/             (the commands of tools/packaging/build_sycl_linux.sh)
-#   Metal                macOS runner                  target strata                      (engine/metal/; metal-build.yml keeps its own strata build)
-# ggml comes from the vendored engine/third_party/strata-ggml (frozen at llama.cpp's pin), the same tree the release builds use: nothing is downloaded.
-# Architectures are fewer than the release package's (compile time); the flags that decide which sources and defines are built are the release's.
+name: Backend compile checks (fork self-hosted)
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/backends.yml
-      - engine/CMakeLists.txt
-      - engine/CMakePresets.json
-      - engine/cmake/**
-      - engine/src/**
-      - engine/include/**
-      - engine/third_party/**
-      - engine/sycl/**
-      - engine/metal/**
-      - terminal/setup.py
-      - tools/packaging/build_cuda_linux.sh
-      - tools/packaging/build_hip_linux.sh
-      - tools/packaging/build_sycl_linux.sh
-  pull_request:
-    paths:
-      - .github/workflows/backends.yml
-      - engine/CMakeLists.txt
-      - engine/CMakePresets.json
-      - engine/cmake/**
-      - engine/src/**
-      - engine/include/**
-      - engine/third_party/**
-      - engine/sycl/**
-      - engine/metal/**
-      - terminal/setup.py
-      - tools/packaging/build_cuda_linux.sh
-      - tools/packaging/build_hip_linux.sh
-      - tools/packaging/build_sycl_linux.sh
   workflow_dispatch:
+    inputs:
+      backend:
+        description: Backend to compile
+        required: true
+        type: choice
+        default: cuda
+        options: [cuda, hip, sycl, all]
+      source_sha:
+        description: Reviewed exact 40-character commit SHA in the fork
+        required: true
+        default: '7c98495a367b22cd968bb46f0a474058dbaf377b'
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: backends-${{ github.ref }}
-  cancel-in-progress: true
+  group: strata-self-hosted
+  cancel-in-progress: false
 
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 2G
+  CMAKE_BUILD_PARALLEL_LEVEL: '1'
+  CTEST_PARALLEL_LEVEL: '2'
+  SOURCE_SHA: ${{ inputs.source_sha }}
 
 jobs:
   cuda:
     name: CUDA ${{ matrix.cuda }}
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' && (inputs.backend == 'cuda' || inputs.backend == 'all')
     timeout-minutes: 120
     container: nvidia/cuda:${{ matrix.image }}
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           # the cuda12 package is the one for Pascal and Volta: sm_60 needs STRATA_EXPERIMENTAL_SM60 (tools/packaging/build_cuda_linux.sh)
@@ -73,14 +50,17 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache
           cmake --version | head -1
-      - uses: actions/checkout@v4
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
-      - uses: actions/cache@v4
-        with:
-          path: .ccache
-          key: ccache-cuda${{ matrix.cuda }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/cmake/**') }}
-          restore-keys: ccache-cuda${{ matrix.cuda }}-
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - name: Configure (preset cuda-compile)
         run: |
           nvcc --version | tail -2
@@ -88,13 +68,14 @@ jobs:
             "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}" -DSTRATA_EXPERIMENTAL_SM60=${{ matrix.sm60 }} \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
       - name: Build strata
-        run: cmake --build build --target strata -j "$(nproc)"
+        run: cmake --build build --target strata -j 1
       - name: Cache statistics
         run: ccache -s | head -8
 
   hip:
     name: HIP ROCm 7.2
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' && (inputs.backend == 'hip' || inputs.backend == 'all')
     timeout-minutes: 120
     container: rocm/dev-ubuntu-24.04:7.2.4-complete
     steps:
@@ -103,14 +84,17 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache
           cmake --version | head -1
-      - uses: actions/checkout@v4
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
-      - uses: actions/cache@v4
-        with:
-          path: .ccache
-          key: ccache-hip72-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/cmake/**') }}
-          restore-keys: ccache-hip72-
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - name: Configure (preset hip-compile)
         run: |
           /opt/rocm/llvm/bin/clang++ --version | head -1
@@ -118,7 +102,7 @@ jobs:
             -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
       - name: Build strata
-        run: cmake --build build --target strata -j "$(nproc)"
+        run: cmake --build build --target strata -j 1
       - name: Cache statistics
         run: ccache -s | head -8
 
@@ -127,7 +111,8 @@ jobs:
     # 2025.3.2 compiler does not have: it stops at "no member named 'entangle'"; the intel/oneapi-basekit images end at 2025.3), so the
     # compiler comes from Intel's apt repository at a pinned version.
     name: SYCL oneAPI 2026.1
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' && (inputs.backend == 'sycl' || inputs.backend == 'all')
     timeout-minutes: 120
     container: ubuntu:24.04
     steps:
@@ -140,14 +125,17 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 intel-oneapi-mkl-devel-2026.1=2026.1.0-236
-      - uses: actions/checkout@v4
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
-      - uses: actions/cache@v4
-        with:
-          path: .ccache
-          key: ccache-sycl-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/sycl/**') }}
-          restore-keys: ccache-sycl-
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - name: Configure and build (the commands of tools/packaging/build_sycl_linux.sh)
         shell: bash
         run: |
@@ -156,39 +144,7 @@ jobs:
           cmake -S engine/sycl -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
             -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build --target strata -j "$(nproc)"
+          cmake --build build --target strata -j 1
       - name: Cache statistics
         run: ccache -s | head -8
 
-  metal:
-    name: Metal strata
-    # the macOS 26 SDK: engine/metal/src/mtl_rt.mm names MTLGPUFamilyMetal4 behind @available (a run-time check); the names must be in the SDK
-    runs-on: macos-26
-    timeout-minutes: 60
-    env:
-      # engine/metal/setup_mac.py's metal-cpp pin (the same as metal-build.yml)
-      METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
-      METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Tools
-        run: brew install ninja ccache
-      - name: metal-cpp
-        run: |
-          curl -fsSL "$METAL_CPP_URL" -o metal-cpp.zip
-          echo "$METAL_CPP_SHA256  metal-cpp.zip" | shasum -a 256 -c -
-          unzip -q metal-cpp.zip -d _mcpp
-      - uses: actions/cache@v4
-        with:
-          path: .ccache
-          key: ccache-metal-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/metal/**') }}
-          restore-keys: ccache-metal-
-      - name: Configure
-        run: |
-          cmake -S engine/metal -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DMETAL_CPP_DIR="$PWD/_mcpp/metal-cpp" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-      - name: Build and link strata
-        run: cmake --build build-metal --target strata
