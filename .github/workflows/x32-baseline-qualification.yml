@@ -1,0 +1,282 @@
+name: X32 relevant baseline qualification (fork self-hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '1'
+  CTEST_PARALLEL_LEVEL: '2'
+  SOURCE_SHA: '5fcc0948bf8500bb162c50c80667bf06fd56803b'
+
+jobs:
+  linux:
+    name: Linux / X32 relevant checks
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    container:
+      image: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+      options: --init
+    timeout-minutes: 40
+    steps:
+      - name: Container tools
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Isolated Python environment
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-0"
+          echo "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-0/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Qwen4 route migration tests
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, runpy, shutil, sys, tempfile, xml.etree.ElementTree as ET
+          root=pathlib.Path.cwd()
+          check=runpy.run_path(str(root/"tools"/"check"))
+          scratch=pathlib.Path(tempfile.mkdtemp(prefix="strata-r7-",dir=os.environ["RUNNER_TEMP"]))
+          try:
+              ctx=check["Scratch"](str(scratch),True)
+              targets=["terminal/tests/terminal/test_qwen4_route_move.py"]
+              report=scratch/"result.xml"
+              log=scratch/"result.log"
+              cmd=[sys.executable,"-m","pytest","-q","-p","no:cacheprovider","-o","junit_family=xunit2","-o","faulthandler_timeout=90","--tb=short","--junitxml="+str(report),*[str(root/p) for p in targets]]
+              rc,secs=check["run_cmd"](cmd,str(root/"terminal"),ctx.env(),240,str(log))
+              print("PYTHON EXIT",rc,"seconds",round(secs,1),flush=True)
+              if not report.is_file(): sys.exit(1)
+              cases=list(ET.parse(report).iter("testcase"))
+              bad=[c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+              skipped=[c for c in cases if c.find("skipped") is not None]
+              for c in cases:
+                  print("CASE",c.get("classname"),c.get("name"),"FAIL" if c in bad else "SKIP" if c in skipped else "PASS",flush=True)
+              required=["test_pictures_stay_on_with_the_reader_of_the_engine_and_the_1024_budget","test_pictures_use_the_gpu_reader_on_a_24_gib_card_and_keep_the_1024_budget","test_a_picture_budget_the_config_kept_is_kept"]
+              covered=all(any(c.get("name")==n and c not in bad and c not in skipped for c in cases) for n in required)
+              print("SUMMARY",len(cases),"failures",len(bad),"skips",len(skipped),"required coverage",covered,flush=True)
+              sys.exit(0 if rc==0 and covered and not bad and not skipped else 1)
+          finally:
+              shutil.rmtree(scratch)
+          PY
+      - name: RAM reserve regression files
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os,pathlib,subprocess,sys,tempfile,shutil,json
+          root=pathlib.Path.cwd()
+          scratch=pathlib.Path(tempfile.mkdtemp(prefix="strata-r7-node-",dir=os.environ["RUNNER_TEMP"]))
+          try:
+              home=scratch/"home"
+              home.mkdir()
+              env=dict(os.environ,HOME=str(home),USERPROFILE=str(home),STRATA_HOME=str(home),STRATA_SETTINGS_FILE=str(scratch/"app-settings.json"),STRATA_COMPONENTS_DIR=str(scratch/"components"),LOCALAPPDATA=str(scratch/"Local"),APPDATA=str(scratch/"Roaming"),XDG_DATA_HOME=str(scratch/"xdg-data"),XDG_STATE_HOME=str(scratch/"xdg-state"),XDG_CONFIG_HOME=str(scratch/"xdg-config"),TMP=str(scratch),TEMP=str(scratch),TMPDIR=str(scratch))
+              npm=shutil.which("npm.cmd" if os.name=="nt" else "npm")
+              assert npm
+              host=root/"app"/"host"
+              subprocess.run([npm,"ci","--no-audit","--no-fund"],cwd=host,env=env,check=True,timeout=900)
+              files=["nemochonk-reserve","computer-use-reserve","qwen4-ram-reserve","resource-ram","resource-rammode"]
+              paths=["tests/"+f+".test.mjs" for f in files]
+              for p in paths: assert (host/p).is_file()
+              node=shutil.which("node")
+              assert node
+              check=__import__("runpy").run_path(str(root/"tools"/"check"))
+              log=scratch/"node.log"
+              rc,secs=check["run_cmd"]([node,"--test","--test-timeout=180000","--test-concurrency=1","--test-reporter=spec",*paths],str(host),env,600,str(log))
+              print("NODE EXIT",rc,"seconds",round(secs,1),flush=True)
+              lines=log.read_text(encoding="utf-8",errors="replace").splitlines()
+              for line in lines:
+                  if len(line)<500 and (line.startswith(("✔","✖","ℹ","✓","✗")) or "Computer use choice reaches" in line): print(line,flush=True)
+              sys.exit(0 if rc==0 else 1)
+          finally:
+              shutil.rmtree(scratch)
+          PY
+      - name: Clean Python environment
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-0"
+  windows:
+    name: Windows / X32 relevant checks
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    defaults:
+      run:
+        shell: powershell
+    timeout-minutes: 40
+    steps:
+      - name: Validate requested SHA
+        shell: powershell
+        run: |
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') {
+              throw 'Expected a full lowercase commit SHA'
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: powershell
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) {
+              throw 'Checked-out SHA does not match request'
+          }
+      - name: Copy protected Python distribution
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none'
+          $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-0'
+          if (Test-Path -LiteralPath $target) { throw 'Unexpected existing runtime directory' }
+          if (-not (Test-Path -LiteralPath (Join-Path $source 'python.exe') -PathType Leaf)) { throw 'Provisioned Python missing' }
+          New-Item -ItemType Directory -Path $target | Out-Null
+          robocopy $source $target /E /COPY:DAT /DCOPY:DAT /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { throw "Python copy failed: $LASTEXITCODE" }
+          $exe = Join-Path $target 'python.exe'
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $source 'python.exe') -Algorithm SHA256).Hash) { throw 'Interpreter hash mismatch' }
+          $env:PYTHONNOUSERSITE = '1'
+          Remove-Item Env:PYTHONHOME,Env:PYTHONPATH -ErrorAction SilentlyContinue
+          & $exe -I -c "import sys, pathlib, os; p=pathlib.Path(sys.executable).resolve().parent; assert sys.version_info[:3]==(3,12,10); assert pathlib.Path(sys.prefix).resolve()==p; assert sys.prefix==sys.base_prefix; assert pathlib.Path(sys._base_executable).resolve()==pathlib.Path(sys.executable).resolve(); print('Standalone runtime:',p)"
+          if ($LASTEXITCODE -ne 0) { throw 'Copied runtime is not standalone' }
+          $site = & $exe -I -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot locate isolated site-packages' }
+          $site = [IO.Path]::GetFullPath($site)
+          $expectedSite = Join-Path $target 'Lib\site-packages'
+          if ($site -ine $expectedSite) { throw "Unexpected site-packages: $site" }
+          & $exe -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --target $site -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          $target | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          (Join-Path $target 'Scripts') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "STRATA_CI_PYTHON=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          'PYTHONNOUSERSITE=1' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Verify standalone interpreter and child imports
+        run: |
+          @'
+          import os, sys, pathlib, subprocess, json
+          import pytest, jinja2, numpy
+          exe = pathlib.Path(os.environ["STRATA_CI_PYTHON"]).resolve()
+          root = exe.parent
+          assert pathlib.Path(sys.executable).resolve() == exe
+          assert sys.prefix == sys.base_prefix
+          for m in (pytest, jinja2, numpy):
+              assert pathlib.Path(m.__file__).resolve().is_relative_to(root), m.__file__
+          code = "import os,sys,json,jinja2,numpy; print(json.dumps(dict(pid=os.getpid(),ppid=os.getppid(),exe=sys.executable,prefix=sys.prefix,jinja=jinja2.__file__,numpy=numpy.__file__)),flush=True)"
+          env = dict(os.environ, PYTHONPATH=str(pathlib.Path.cwd()/"terminal"))
+          p = subprocess.Popen([sys.executable,"-c",code],env=env,stdout=subprocess.PIPE,text=True)
+          output,_ = p.communicate(timeout=30)
+          assert p.returncode == 0
+          data=json.loads(output)
+          assert data["pid"] == p.pid and data["ppid"] == os.getpid(), data
+          assert pathlib.Path(data["prefix"]).resolve() == root
+          for key in ("jinja","numpy"):
+              assert pathlib.Path(data[key]).resolve().is_relative_to(root), data
+          print("PASS: direct child PID, isolated imports after PYTHONPATH replacement")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: Qwen4 route migration tests
+        shell: powershell
+        run: |
+          @'
+          import json, os, pathlib, runpy, shutil, sys, tempfile, xml.etree.ElementTree as ET
+          root=pathlib.Path.cwd()
+          check=runpy.run_path(str(root/"tools"/"check"))
+          scratch=pathlib.Path(tempfile.mkdtemp(prefix="strata-r7-",dir=os.environ["RUNNER_TEMP"]))
+          try:
+              ctx=check["Scratch"](str(scratch),True)
+              targets=["terminal/tests/terminal/test_qwen4_route_move.py"]
+              report=scratch/"result.xml"
+              log=scratch/"result.log"
+              cmd=[sys.executable,"-m","pytest","-q","-p","no:cacheprovider","-o","junit_family=xunit2","-o","faulthandler_timeout=90","--tb=short","--junitxml="+str(report),*[str(root/p) for p in targets]]
+              rc,secs=check["run_cmd"](cmd,str(root/"terminal"),ctx.env(),240,str(log))
+              print("PYTHON EXIT",rc,"seconds",round(secs,1),flush=True)
+              if not report.is_file(): sys.exit(1)
+              cases=list(ET.parse(report).iter("testcase"))
+              bad=[c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+              skipped=[c for c in cases if c.find("skipped") is not None]
+              for c in cases:
+                  print("CASE",c.get("classname"),c.get("name"),"FAIL" if c in bad else "SKIP" if c in skipped else "PASS",flush=True)
+              required=["test_pictures_stay_on_with_the_reader_of_the_engine_and_the_1024_budget","test_pictures_use_the_gpu_reader_on_a_24_gib_card_and_keep_the_1024_budget","test_a_picture_budget_the_config_kept_is_kept"]
+              covered=all(any(c.get("name")==n and c not in bad and c not in skipped for c in cases) for n in required)
+              print("SUMMARY",len(cases),"failures",len(bad),"skips",len(skipped),"required coverage",covered,flush=True)
+              sys.exit(0 if rc==0 and covered and not bad and not skipped else 1)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | python -
+          exit $LASTEXITCODE
+      - name: RAM reserve regression files
+        shell: powershell
+        run: |
+          @'
+          import os,pathlib,subprocess,sys,tempfile,shutil,json
+          root=pathlib.Path.cwd()
+          scratch=pathlib.Path(tempfile.mkdtemp(prefix="strata-r7-node-",dir=os.environ["RUNNER_TEMP"]))
+          try:
+              home=scratch/"home"
+              home.mkdir()
+              env=dict(os.environ,HOME=str(home),USERPROFILE=str(home),STRATA_HOME=str(home),STRATA_SETTINGS_FILE=str(scratch/"app-settings.json"),STRATA_COMPONENTS_DIR=str(scratch/"components"),LOCALAPPDATA=str(scratch/"Local"),APPDATA=str(scratch/"Roaming"),XDG_DATA_HOME=str(scratch/"xdg-data"),XDG_STATE_HOME=str(scratch/"xdg-state"),XDG_CONFIG_HOME=str(scratch/"xdg-config"),TMP=str(scratch),TEMP=str(scratch),TMPDIR=str(scratch))
+              npm=shutil.which("npm.cmd" if os.name=="nt" else "npm")
+              assert npm
+              host=root/"app"/"host"
+              subprocess.run([npm,"ci","--no-audit","--no-fund"],cwd=host,env=env,check=True,timeout=900)
+              files=["nemochonk-reserve","computer-use-reserve","qwen4-ram-reserve","resource-ram","resource-rammode"]
+              paths=["tests/"+f+".test.mjs" for f in files]
+              for p in paths: assert (host/p).is_file()
+              node=shutil.which("node")
+              assert node
+              check=__import__("runpy").run_path(str(root/"tools"/"check"))
+              log=scratch/"node.log"
+              rc,secs=check["run_cmd"]([node,"--test","--test-timeout=180000","--test-concurrency=1","--test-reporter=spec",*paths],str(host),env,600,str(log))
+              print("NODE EXIT",rc,"seconds",round(secs,1),flush=True)
+              lines=log.read_text(encoding="utf-8",errors="replace").splitlines()
+              for line in lines:
+                  if len(line)<500 and (line.startswith(("✔","✖","ℹ","✓","✗")) or "Computer use choice reaches" in line): print(line,flush=True)
+              sys.exit(0 if rc==0 else 1)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | python -
+          exit $LASTEXITCODE
+      - name: Clean copied Python
+        if: always()
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-0'
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }
