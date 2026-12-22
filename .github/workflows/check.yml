@@ -26,7 +26,9 @@ jobs:
     name: Cleanroom / check_no_ggml
     runs-on: [self-hosted, linux, x64, strata]
     if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
-    container: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    container:
+      image: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+      options: --init
     timeout-minutes: 10
     steps:
       - name: Container tools
@@ -79,7 +81,9 @@ jobs:
     name: Linux / ${{ matrix.name }}
     runs-on: [self-hosted, linux, x64, strata]
     if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
-    container: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    container:
+      image: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+      options: --init
     timeout-minutes: 150
     strategy:
       fail-fast: false

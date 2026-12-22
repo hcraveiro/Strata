@@ -1,0 +1,277 @@
+name: Infrastructure correction qualification (fork self-hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '1'
+  CTEST_PARALLEL_LEVEL: '2'
+  SOURCE_SHA: 'ec652feffee250809ecc6f4f119867e7a698cb1c'
+
+jobs:
+  linux:
+    name: linux / ${{ matrix.kind }} diagnostics
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    container:
+      image: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+      options: --init
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - kind: python
+            targets: "[\"terminal/tools/test_mtp_fetch.py::OneAtATime::test_a_download_ends_with_the_process_that_started_it\",\"terminal/tools/test_mtp_fetch.py::OneAtATime::test_the_shell_style_flag_still_follows_a_direct_parent\",\"terminal/tests/terminal/test_lifecycle_matrix.py::LifecycleMatrix::test_runtime_owner_killed\",\"terminal/tests/terminal/test_runtime.py::RuntimeTests::test_hard_killed_host_child_exits_and_next_start_recovers_private_state\"]"
+          - kind: node
+            targets: "[\"Started by the shell (STRATA_EXIT_WITH_PARENT=1), the host leaves when its parent is killed\",\"endTreeThenKill follows a TERM that is ignored with a KILL of the group\",\"Stop ends the job and everything it started, deletes the copies, leaves the person's files alone, and the run then reads as cancelled\"]"
+    steps:
+      - name: Container tools
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Isolated Python environment
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}"
+          echo "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.kind == 'node'
+        with:
+          node-version: '24'
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Targeted diagnostics
+        env:
+          TARGETS: ${{ matrix.targets }}
+          KIND: ${{ matrix.kind }}
+          PYTHONIOENCODING: utf-8
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, re, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET
+          root = pathlib.Path.cwd()
+          targets = json.loads(os.environ["TARGETS"])
+          kind = os.environ["KIND"]
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-diagnostic-", dir=os.environ["RUNNER_TEMP"]))
+          rc = 1
+          try:
+              tmp = scratch / "tmp"
+              tmp.mkdir()
+              env = dict(os.environ, TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+              report = scratch / "result.xml"
+              log = scratch / "result.log"
+              if kind == "python":
+                  cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2", "--tb=short", "--junitxml=" + str(report), *[str(root / t.split("::")[0]) + "::" + t.split("::",1)[1] for t in targets]]
+                  cwd = root / "terminal"
+              else:
+                  cwd = root / "app" / "host"
+                  npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+                  if not npm:
+                      raise RuntimeError("npm not found")
+                  subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=cwd, env=env, check=True, timeout=900)
+                  pattern = "|".join(re.escape(t).replace(r"\ ", " ").replace(r"\-", "-") for t in targets)
+                  cmd = [shutil.which("node"), "scripts/test.mjs", "--test-name-pattern=" + pattern, "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit", "--test-reporter-destination=" + str(report)]
+                  env["STRATA_TEST_TIMEOUT_MS"] = "180000"
+              # Reuse the upstream bounded process-tree runner.
+              import runpy
+              run_cmd = runpy.run_path(str(root / "tools" / "check"))["run_cmd"]
+              code, seconds = run_cmd(cmd, str(cwd), env, 1800, str(log))
+              print("DIAGNOSTIC", kind, "requested", len(targets), "exit", code, "seconds", round(seconds,1))
+              if report.is_file():
+                  cases = list(ET.parse(report).iter("testcase"))
+                  failures = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+                  skipped = [c for c in cases if c.find("skipped") is not None]
+                  print("JUnit cases", len(cases), "failures", len(failures), "skipped", len(skipped))
+                  for c in failures:
+                      print("FAILED TEST:", c.get("classname"), c.get("name"))
+                      for child in c:
+                          if child.tag in ("failure", "error"):
+                              msg = (child.text or "") + "\n" + child.get("message", "")
+                              # Avoid printing credential-shaped values to public CI logs.
+                              msg = re.sub(r"(?i)(authorization|api[_-]?key|password|access[_-]?token)([\s\x22\x27:=]+)[^\s,;\x22\x27]+", r"\1\2[redacted]", msg)
+                              msg = re.sub(r"(?i)bearer\s+[^\s,;\x22\x27]+", "Bearer [redacted]", msg)
+                              msg = re.sub(r"(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{16,})", "[redacted]", msg)
+                              print(msg[-12000:])
+                  if kind == "python":
+                      complete = len(cases) == len(targets) and not skipped
+                  else:
+                      complete = all(any(t in (c.get("name") or "") and c.find("skipped") is None for c in cases) for t in targets)
+                  print("Target coverage:", complete)
+                  rc = 0 if code == 0 and not failures and complete else 1
+              else:
+                  print("No JUnit report produced; diagnostic incomplete")
+          finally:
+              shutil.rmtree(scratch)
+          sys.exit(rc)
+          
+          PY
+      - name: Clean Python environment
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}"
+  windows:
+    name: windows / ${{ matrix.kind }} diagnostics
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    defaults:
+      run:
+        shell: powershell
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - kind: python
+            targets: "[\"terminal/tools/test_exit_with_parent.py::ExitWithParent::test_a_packer_ends_with_the_process_that_started_it\",\"terminal/tools/test_exit_with_parent.py::ExitWithParent::test_the_control_cli_ends_with_the_host_that_started_it\",\"terminal/serve/test_inkling_slot_routing.py::SlotRouting::test_a_chat_reuses_its_prompt_one_slot_and_two\",\"terminal/serve/test_ling32_images.py::OpenAIPictures::test_a_data_url_becomes_a_file_one_pad_and_a_counted_picture\",\"terminal/serve/test_ling32_serve_e2e.py::LingServeE2E::test_config_thinking_on_is_the_default_and_a_request_wins\",\"terminal/serve/test_ling32_serve_e2e.py::LingServeE2E::test_tool_result_goes_back_in_ling_spelling_and_a_second_call\"]"
+    steps:
+      - name: Validate requested SHA
+        shell: powershell
+        run: |
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') {
+              throw 'Expected a full lowercase commit SHA'
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: powershell
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) {
+              throw 'Checked-out SHA does not match request'
+          }
+      - name: Select provisioned Python
+        shell: powershell
+        run: |
+          $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Provisioned Python missing' }
+          $version = & $python --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne 'Python 3.12.10') { throw 'Unexpected Python version' }
+          Write-Output $version
+          Split-Path -Parent $python | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Isolated dependencies with base interpreter
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = Join-Path $env:RUNNER_TEMP 'strata-packages-${{ github.run_id }}-${{ github.run_attempt }}'
+          if (Test-Path -LiteralPath $target) { throw 'Unexpected existing package directory' }
+          New-Item -ItemType Directory -Path $target | Out-Null
+          python -m pip --isolated install --disable-pip-version-check --no-cache-dir --target $target -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PYTHONPATH=$target" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PYTHONNOUSERSITE=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Verify base interpreter and isolated dependencies
+        run: |
+          python -c "import sys,os,pytest; from pathlib import Path; assert sys.prefix == sys.base_prefix; assert Path(sys.executable).resolve() == Path(r'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe').resolve(); assert Path(pytest.__file__).resolve().is_relative_to(Path(os.environ['PYTHONPATH']).resolve()); print(sys.executable, pytest.__version__)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Targeted diagnostics
+        env:
+          TARGETS: ${{ matrix.targets }}
+          KIND: ${{ matrix.kind }}
+          PYTHONIOENCODING: utf-8
+        run: |
+          @'
+          import json, os, pathlib, re, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET
+          root = pathlib.Path.cwd()
+          targets = json.loads(os.environ["TARGETS"])
+          kind = os.environ["KIND"]
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-diagnostic-", dir=os.environ["RUNNER_TEMP"]))
+          rc = 1
+          try:
+              tmp = scratch / "tmp"
+              tmp.mkdir()
+              env = dict(os.environ, TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+              report = scratch / "result.xml"
+              log = scratch / "result.log"
+              if kind == "python":
+                  cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2", "--tb=short", "--junitxml=" + str(report), *[str(root / t.split("::")[0]) + "::" + t.split("::",1)[1] for t in targets]]
+                  cwd = root / "terminal"
+              else:
+                  cwd = root / "app" / "host"
+                  npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+                  if not npm:
+                      raise RuntimeError("npm not found")
+                  subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=cwd, env=env, check=True, timeout=900)
+                  pattern = "|".join(re.escape(t).replace(r"\ ", " ").replace(r"\-", "-") for t in targets)
+                  cmd = [shutil.which("node"), "scripts/test.mjs", "--test-name-pattern=" + pattern, "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit", "--test-reporter-destination=" + str(report)]
+                  env["STRATA_TEST_TIMEOUT_MS"] = "180000"
+              # Reuse the upstream bounded process-tree runner.
+              import runpy
+              run_cmd = runpy.run_path(str(root / "tools" / "check"))["run_cmd"]
+              code, seconds = run_cmd(cmd, str(cwd), env, 1800, str(log))
+              print("DIAGNOSTIC", kind, "requested", len(targets), "exit", code, "seconds", round(seconds,1))
+              if report.is_file():
+                  cases = list(ET.parse(report).iter("testcase"))
+                  failures = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+                  skipped = [c for c in cases if c.find("skipped") is not None]
+                  print("JUnit cases", len(cases), "failures", len(failures), "skipped", len(skipped))
+                  for c in failures:
+                      print("FAILED TEST:", c.get("classname"), c.get("name"))
+                      for child in c:
+                          if child.tag in ("failure", "error"):
+                              msg = (child.text or "") + "\n" + child.get("message", "")
+                              # Avoid printing credential-shaped values to public CI logs.
+                              msg = re.sub(r"(?i)(authorization|api[_-]?key|password|access[_-]?token)([\s\x22\x27:=]+)[^\s,;\x22\x27]+", r"\1\2[redacted]", msg)
+                              msg = re.sub(r"(?i)bearer\s+[^\s,;\x22\x27]+", "Bearer [redacted]", msg)
+                              msg = re.sub(r"(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{16,})", "[redacted]", msg)
+                              print(msg[-12000:])
+                  if kind == "python":
+                      complete = len(cases) == len(targets) and not skipped
+                  else:
+                      complete = all(any(t in (c.get("name") or "") and c.find("skipped") is None for c in cases) for t in targets)
+                  print("Target coverage:", complete)
+                  rc = 0 if code == 0 and not failures and complete else 1
+              else:
+                  print("No JUnit report produced; diagnostic incomplete")
+          finally:
+              shutil.rmtree(scratch)
+          sys.exit(rc)
+          
+          '@ | python -
+          exit $LASTEXITCODE
+      - name: Clean isolated dependencies
+        if: always()
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'strata-packages-${{ github.run_id }}-${{ github.run_attempt }}'
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
