@@ -1,0 +1,184 @@
+name: Windows snapshot diagnostics (fork self-hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '1'
+  CTEST_PARALLEL_LEVEL: '2'
+  SOURCE_SHA: '5fcc0948bf8500bb162c50c80667bf06fd56803b'
+
+jobs:
+  windows:
+    name: Windows / snapshot ${{ matrix.part }}
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    defaults:
+      run:
+        shell: powershell
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - name: Validate requested SHA
+        shell: powershell
+        run: |
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') {
+              throw 'Expected a full lowercase commit SHA'
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: powershell
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) {
+              throw 'Checked-out SHA does not match request'
+          }
+      - name: Copy protected Python distribution
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none'
+          $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}'
+          if (Test-Path -LiteralPath $target) { throw 'Unexpected existing runtime directory' }
+          if (-not (Test-Path -LiteralPath (Join-Path $source 'python.exe') -PathType Leaf)) { throw 'Provisioned Python missing' }
+          New-Item -ItemType Directory -Path $target | Out-Null
+          robocopy $source $target /E /COPY:DAT /DCOPY:DAT /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { throw "Python copy failed: $LASTEXITCODE" }
+          $exe = Join-Path $target 'python.exe'
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $source 'python.exe') -Algorithm SHA256).Hash) { throw 'Interpreter hash mismatch' }
+          $env:PYTHONNOUSERSITE = '1'
+          Remove-Item Env:PYTHONHOME,Env:PYTHONPATH -ErrorAction SilentlyContinue
+          & $exe -I -c "import sys, pathlib, os; p=pathlib.Path(sys.executable).resolve().parent; assert sys.version_info[:3]==(3,12,10); assert pathlib.Path(sys.prefix).resolve()==p; assert sys.prefix==sys.base_prefix; assert pathlib.Path(sys._base_executable).resolve()==pathlib.Path(sys.executable).resolve(); print('Standalone runtime:',p)"
+          if ($LASTEXITCODE -ne 0) { throw 'Copied runtime is not standalone' }
+          $site = & $exe -I -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot locate isolated site-packages' }
+          $site = [IO.Path]::GetFullPath($site)
+          $expectedSite = Join-Path $target 'Lib\site-packages'
+          if ($site -ine $expectedSite) { throw "Unexpected site-packages: $site" }
+          & $exe -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --target $site -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          $target | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          (Join-Path $target 'Scripts') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "STRATA_CI_PYTHON=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          'PYTHONNOUSERSITE=1' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Verify standalone interpreter and child imports
+        run: |
+          @'
+          import os, sys, pathlib, subprocess, json
+          import pytest, jinja2, numpy
+          exe = pathlib.Path(os.environ["STRATA_CI_PYTHON"]).resolve()
+          root = exe.parent
+          assert pathlib.Path(sys.executable).resolve() == exe
+          assert sys.prefix == sys.base_prefix
+          for m in (pytest, jinja2, numpy):
+              assert pathlib.Path(m.__file__).resolve().is_relative_to(root), m.__file__
+          code = "import os,sys,json,jinja2,numpy; print(json.dumps(dict(pid=os.getpid(),ppid=os.getppid(),exe=sys.executable,prefix=sys.prefix,jinja=jinja2.__file__,numpy=numpy.__file__)),flush=True)"
+          env = dict(os.environ, PYTHONPATH=str(pathlib.Path.cwd()/"terminal"))
+          p = subprocess.Popen([sys.executable,"-c",code],env=env,stdout=subprocess.PIPE,text=True)
+          output,_ = p.communicate(timeout=30)
+          assert p.returncode == 0
+          data=json.loads(output)
+          assert data["pid"] == p.pid and data["ppid"] == os.getpid(), data
+          assert pathlib.Path(data["prefix"]).resolve() == root
+          for key in ("jinja","numpy"):
+              assert pathlib.Path(data[key]).resolve().is_relative_to(root), data
+          print("PASS: direct child PID, isolated imports after PYTHONPATH replacement")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: Bounded snapshot cases
+        env:
+          SNAPSHOT_PART: ${{ matrix.part }}
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: 'utf-8'
+        shell: powershell
+        run: |
+          @'
+          import json, os, pathlib, re, runpy, shutil, sys, tempfile, xml.etree.ElementTree as ET
+          root=pathlib.Path.cwd()
+          check=runpy.run_path(str(root/"tools"/"check"))
+          manifest=sorted(set((root/"terminal"/"tests"/"snapshot").rglob("test_*.py")) | set((root/"terminal"/"tests"/"snapshot").rglob("*_test.py")))
+          expected=["terminal/tests/snapshot/test_auto_drafter_fresh_install.py","terminal/tests/snapshot/test_config_snapshot.py","terminal/tests/snapshot/test_drafting_chosen_holds.py","terminal/tests/snapshot/test_drafting_round_trip.py","terminal/tests/snapshot/test_drafting_word_restart.py","terminal/tests/snapshot/test_entry_points_agree.py","terminal/tests/snapshot/test_ling32_app_snapshot.py","terminal/tests/snapshot/test_ling32_chunk_snapshot.py","terminal/tests/snapshot/test_normalize_port.py","terminal/tests/snapshot/test_strix_app_reserve.py","terminal/tests/snapshot/test_strix_reserve.py"]
+          assert [p.relative_to(root).as_posix() for p in manifest]==expected
+          part=int(os.environ["SNAPSHOT_PART"])
+          assert 1<=part<=4
+          scratch=pathlib.Path(tempfile.mkdtemp(prefix="strata-snapdiag-",dir=os.environ["RUNNER_TEMP"]))
+          try:
+              home=scratch/"home"
+              home.mkdir()
+              ctx=check["Scratch"](str(scratch/"check"),True)
+              env=ctx.env(dict(HOME=str(home),USERPROFILE=str(home),STRATA_HOME=str(home),LOCALAPPDATA=str(scratch/"Local"),APPDATA=str(scratch/"Roaming"),XDG_DATA_HOME=str(scratch/"xdg-data"),XDG_STATE_HOME=str(scratch/"xdg-state"),XDG_CONFIG_HOME=str(scratch/"xdg-config"),PYTHONIOENCODING="utf-8"))
+              for key in ("STRATA_SNAPSHOT_UPDATE","STRATA_SNAPSHOT_SKIP_APP","STRATA_SNAPSHOT_NODE","STRATA_SNAPSHOT_PYTHON","STRATA_SNAPSHOT_REPO","PYTEST_ADDOPTS","PYTEST_PLUGINS"):
+                  env.pop(key,None)
+              node,why=check["node_version"]()
+              assert node,why
+              npm=check["npm_cmd"]()
+              assert npm
+              rc,secs=check["run_cmd"]([npm,"ci","--no-audit","--no-fund"],str(root/"app"/"host"),env,900,str(scratch/"npm.log"))
+              print("NPM",rc,round(secs,1),flush=True)
+              if rc!=0: sys.exit(1)
+              # Collect exact test IDs once per job; partition the expensive matrix by case.
+              collect=scratch/"collect.log"
+              base=[sys.executable,"-m","pytest","-p","no:cacheprovider"]
+              rc,secs=check["run_cmd"](base+["--collect-only","-q",str(root/"terminal"/"tests"/"snapshot")],str(root/"terminal"),env,120,str(collect))
+              assert rc==0,"collection failed"
+              ids=[x.strip() for x in collect.read_text(encoding="utf-8",errors="replace").splitlines() if re.fullmatch(r"tests[/\\]snapshot[/\\]test_[^:\r\n]+\.py::[^ \r\n]+",x.strip())]
+              ids=[x.replace("\\","/") for x in ids]
+              assert len(ids)==80 and len(set(ids))==80,("collection mismatch",len(ids))
+              assert set(x.split("::")[0] for x in ids)==set(p.removeprefix("terminal/") for p in expected)
+              selected=ids[part-1::4]
+              print("MANIFEST",json.dumps(dict(part=part,all=len(ids),selected=selected)),flush=True)
+              results=[]
+              # Fresh pytest process per case: identifies the exact timeout and avoids
+              # state carried across cases. Bound each child tree using tools/check.
+              for index,nodeid in enumerate(selected):
+                  print("START",index+1,len(selected),nodeid,flush=True)
+                  log=scratch/("case-%02d.log"%index)
+                  report=scratch/("case-%02d.xml"%index)
+                  cmd=base+["-vv","--tb=short","-o","junit_family=xunit2","-o","faulthandler_timeout=180","--junitxml="+str(report),nodeid]
+                  rc,secs=check["run_cmd"](cmd,str(root/"terminal"),env,240,str(log))
+                  cases=list(ET.parse(report).iter("testcase")) if report.is_file() else []
+                  counts=dict(passed=0,failed=0,skipped=0)
+                  for c in cases:
+                      k="failed" if c.find("failure") is not None or c.find("error") is not None else "skipped" if c.find("skipped") is not None else "passed"
+                      counts[k]+=1
+                  status="PASS" if rc==0 and len(cases)==1 and counts["passed"]==1 else "TIMEOUT" if rc is None else "FAIL"
+                  row=dict(nodeid=nodeid,status=status,exit=rc,seconds=round(secs,1),**counts)
+                  results.append(row)
+                  print("RESULT",json.dumps(row,ensure_ascii=True),flush=True)
+                  if status!="PASS":
+                      # Only print stack frame locations, exception class names, and test IDs.
+                      # Do not publish arbitrary captured subprocess output in this public repo.
+                      for line in log.read_text(encoding="utf-8",errors="replace").splitlines()[-180:]:
+                          if re.match(r'^\s*File ".*", line \d+ in ',line) or re.match(r"^(Timeout \(|Thread |Current thread |FAILED |ERROR |E\s+\w+(?:Error|Exception):)",line):
+                              if line.lstrip().startswith("E "):
+                                  line=line.split(":",1)[0]
+                              elif line.startswith(("FAILED ","ERROR ")):
+                                  line=line.split(" - ",1)[0]
+                              print(line.encode("ascii","backslashreplace").decode("ascii")[:600],flush=True)
+              print("PART SUMMARY",json.dumps(dict(part=part,expected=len(selected),passed=sum(r["status"]=="PASS" for r in results),failed=sum(r["status"]=="FAIL" for r in results),timed_out=sum(r["status"]=="TIMEOUT" for r in results),results=results),ensure_ascii=True),flush=True)
+              sys.exit(0 if len(results)==len(selected) and all(r["status"]=="PASS" for r in results) else 1)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | python -
+          exit $LASTEXITCODE
+      - name: Clean copied Python
+        if: always()
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}'
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }
