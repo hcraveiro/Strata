@@ -7,7 +7,7 @@ concurrency:
   group: strata-self-hosted
   cancel-in-progress: false
 env:
-  SOURCE_SHA: 'dcdffb052c29d7268b7ada8e3e761ba32f438170'
+  SOURCE_SHA: 'bbda668f1f87657b293b6199a189b5a3e550d09c'
 jobs:
   linux:
     runs-on: [self-hosted, linux, x64, strata]
