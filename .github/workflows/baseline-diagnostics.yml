@@ -1,0 +1,275 @@
+name: Baseline failure diagnostics (fork self-hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '1'
+  CTEST_PARALLEL_LEVEL: '2'
+  SOURCE_SHA: 'ec652feffee250809ecc6f4f119867e7a698cb1c'
+
+jobs:
+  linux:
+    name: linux / ${{ matrix.kind }} diagnostics
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    container: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - kind: python
+            targets: "[\"terminal/tools/test_mtp_fetch.py::OneAtATime::test_a_download_ends_with_the_process_that_started_it\",\"terminal/tools/test_mtp_fetch.py::OneAtATime::test_the_shell_style_flag_still_follows_a_direct_parent\",\"terminal/tools/test_setup_feed_models.py::TerminalAndApp::test_without_a_list_and_with_ling_unreleased_the_table_is_without_it\",\"terminal/tools/test_setup_feed_models.py::TerminalAndApp::test_without_a_list_the_table_is_the_same\",\"terminal/tools/test_setup_qwen4.py::Table::test_the_cli_takes_the_family_and_the_flags\",\"terminal/tools/test_strata_bench.py::RedactionTests::test_paths_names_ips_and_keys\",\"terminal/tools/test_strata_mcp.py::MacCatalog::test_the_model_list_ends_with_qwen4_when_it_is_released\",\"terminal/tools/test_strata_mcp.py::MacCatalog::test_the_model_list_is_the_macs_sizes_with_unified_memory_verdicts\",\"terminal/tools/test_strata_mcp.py::MacCatalog::test_the_model_list_is_without_ling_while_it_is_unreleased\",\"tools/test_bench_results_index.py::BenchResultsIndex::test_the_index_is_current_and_lists_every_folder\",\"tools/test_capability_table.py::CapabilityTable::test_pages_and_table_are_what_the_generator_writes\",\"tools/test_check_links.py::LinkCheck::test_current_pages_have_no_broken_local_links\",\"tools/test_settings_register.py::SettingsRegister::test_engine_reads_nothing_unregistered\",\"terminal/tests/terminal/test_glimmer_family.py::test_shape_engine_and_serve_adapters\",\"terminal/tests/terminal/test_intel_app_install.py::CardList::test_only_linux_and_windows_with_ling_and_only_when_the_engine_is_the_intel_one\",\"terminal/tests/terminal/test_launch.py::CatalogRules::test_a_mac_is_judged_by_unified_memory_and_the_words_follow\",\"terminal/tests/terminal/test_lifecycle_matrix.py::LifecycleMatrix::test_runtime_owner_killed\",\"terminal/tests/terminal/test_ling32_gui.py::OnAMac::test_the_mac_paths_of_setup_go_to_the_ling_installer\",\"terminal/tests/terminal/test_no_acquisition.py::ImportGraphTests::test_static_imports_of_the_installer_are_explicit_commands_only\",\"terminal/tests/terminal/test_no_debugger_children.py::EverySpawnSiteIsListed::test_no_process_is_started_that_nobody_has_looked_at\",\"terminal/tests/terminal/test_qwen4_launch.py::Flags::test_bad_values_are_refused_in_plain_words\",\"terminal/tests/terminal/test_qwen4_route_move.py::TheMove::test_pictures_stay_on_with_the_reader_of_the_engine_and_the_1024_budget\",\"terminal/tests/terminal/test_runtime.py::RuntimeTests::test_hard_killed_host_child_exits_and_next_start_recovers_private_state\",\"terminal/tests/terminal/test_unsloth_gpu_fit_0213.py::TheTerminalMenu::test_the_v100_screenshot\"]"
+          - kind: node
+            targets: "[\"Started by the shell (STRATA_EXIT_WITH_PARENT=1), the host leaves when its parent is killed\",\"endTreeThenKill follows a TERM that is ignored with a KILL of the group\",\"Stop ends the job and everything it started, deletes the copies, leaves the person's files alone, and the run then reads as cancelled\"]"
+    steps:
+      - name: Container tools
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Isolated Python environment
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}"
+          echo "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.kind == 'node'
+        with:
+          node-version: '24'
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Targeted diagnostics
+        env:
+          TARGETS: ${{ matrix.targets }}
+          KIND: ${{ matrix.kind }}
+          PYTHONIOENCODING: utf-8
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, re, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET
+          root = pathlib.Path.cwd()
+          targets = json.loads(os.environ["TARGETS"])
+          kind = os.environ["KIND"]
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-diagnostic-", dir=os.environ["RUNNER_TEMP"]))
+          rc = 1
+          try:
+              tmp = scratch / "tmp"
+              tmp.mkdir()
+              env = dict(os.environ, TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+              report = scratch / "result.xml"
+              log = scratch / "result.log"
+              if kind == "python":
+                  cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2", "--tb=short", "--junitxml=" + str(report), *[str(root / t.split("::")[0]) + "::" + t.split("::",1)[1] for t in targets]]
+                  cwd = root / "terminal"
+              else:
+                  cwd = root / "app" / "host"
+                  npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+                  if not npm:
+                      raise RuntimeError("npm not found")
+                  subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=cwd, env=env, check=True, timeout=900)
+                  pattern = "|".join(re.escape(t).replace(r"\ ", " ").replace(r"\-", "-") for t in targets)
+                  cmd = [shutil.which("node"), "scripts/test.mjs", "--test-name-pattern=" + pattern, "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit", "--test-reporter-destination=" + str(report)]
+                  env["STRATA_TEST_TIMEOUT_MS"] = "180000"
+              # Reuse the upstream bounded process-tree runner.
+              import runpy
+              run_cmd = runpy.run_path(str(root / "tools" / "check"))["run_cmd"]
+              code, seconds = run_cmd(cmd, str(cwd), env, 1800, str(log))
+              print("DIAGNOSTIC", kind, "requested", len(targets), "exit", code, "seconds", round(seconds,1))
+              if report.is_file():
+                  cases = list(ET.parse(report).iter("testcase"))
+                  failures = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+                  skipped = [c for c in cases if c.find("skipped") is not None]
+                  print("JUnit cases", len(cases), "failures", len(failures), "skipped", len(skipped))
+                  for c in failures:
+                      print("FAILED TEST:", c.get("classname"), c.get("name"))
+                      for child in c:
+                          if child.tag in ("failure", "error"):
+                              msg = (child.text or "") + "\n" + child.get("message", "")
+                              # Avoid printing credential-shaped values to public CI logs.
+                              msg = re.sub(r"(?i)(authorization|api[_-]?key|password|access[_-]?token)([\s\x22\x27:=]+)[^\s,;\x22\x27]+", r"\1\2[redacted]", msg)
+                              msg = re.sub(r"(?i)bearer\s+[^\s,;\x22\x27]+", "Bearer [redacted]", msg)
+                              msg = re.sub(r"(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{16,})", "[redacted]", msg)
+                              print(msg[-12000:])
+                  if kind == "python":
+                      complete = len(cases) == len(targets) and not skipped
+                  else:
+                      complete = all(any(t in (c.get("name") or "") and c.find("skipped") is None for c in cases) for t in targets)
+                  print("Target coverage:", complete)
+                  rc = 0 if code == 0 and not failures and complete else 1
+              else:
+                  print("No JUnit report produced; diagnostic incomplete")
+          finally:
+              shutil.rmtree(scratch)
+          sys.exit(rc)
+          
+          PY
+      - name: Clean Python environment
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}"
+  windows:
+    name: windows / ${{ matrix.kind }} diagnostics
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    defaults:
+      run:
+        shell: powershell
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - kind: python
+            targets: "[\"terminal/tools/test_exit_with_parent.py::ExitWithParent::test_a_packer_ends_with_the_process_that_started_it\",\"terminal/tools/test_exit_with_parent.py::ExitWithParent::test_the_control_cli_ends_with_the_host_that_started_it\",\"terminal/tools/test_setup_feed_models.py::TerminalAndApp::test_without_a_list_and_with_ling_unreleased_the_table_is_without_it\",\"terminal/tools/test_setup_feed_models.py::TerminalAndApp::test_without_a_list_the_table_is_the_same\",\"terminal/tools/test_setup_qwen4.py::Table::test_the_cli_takes_the_family_and_the_flags\",\"terminal/tools/test_setup_rocm_pins.py::RocmCompiler::test_no_compiler_names_the_old_place\",\"terminal/tools/test_strata_mcp.py::MacCatalog::test_the_model_list_ends_with_qwen4_when_it_is_released\",\"terminal/tools/test_strata_mcp.py::MacCatalog::test_the_model_list_is_the_macs_sizes_with_unified_memory_verdicts\",\"terminal/tools/test_strata_mcp.py::MacCatalog::test_the_model_list_is_without_ling_while_it_is_unreleased\",\"tools/test_bench_results_index.py::BenchResultsIndex::test_the_index_is_current_and_lists_every_folder\",\"tools/test_capability_table.py::CapabilityTable::test_pages_and_table_are_what_the_generator_writes\",\"tools/test_check_links.py::LinkCheck::test_current_pages_have_no_broken_local_links\",\"tools/test_settings_register.py::SettingsRegister::test_engine_reads_nothing_unregistered\",\"terminal/tests/terminal/test_monitor_bundle.py::MonitorBundleTests::test_bundle_verification_rejects_large_or_linked_input\",\"terminal/tests/terminal/test_no_debugger_children.py::EverySpawnSiteIsListed::test_no_process_is_started_that_nobody_has_looked_at\",\"terminal/tests/terminal/test_qwen4_route_move.py::TheMove::test_pictures_stay_on_with_the_reader_of_the_engine_and_the_1024_budget\",\"terminal/tests/terminal/test_bench.py::BenchTests::test_operator_cancel_stops_live_stream_and_saves_distinct_evidence\",\"terminal/tests/terminal/test_unsloth_gpu_fit_0213.py::TheTerminalMenu::test_the_v100_screenshot\",\"terminal/tests/terminal/test_updater.py::FailedStartRecords::test_the_runtime_records_of_a_failed_start_are_kept_without_tokens_or_keys\",\"terminal/serve/test_inkling_image_usage.py::ImageUsage::test_openai_prompt_tokens_include_the_picture\",\"terminal/serve/test_inkling_serve_e2e.py::TestInklingServeE2E::test_concurrent_streaming_4_8_32_64\",\"terminal/serve/test_inkling_slot_routing.py::SlotRouting::test_a_chat_reuses_its_prompt_one_slot_and_two\",\"terminal/serve/test_ling32_images.py::OpenAIPictures::test_a_data_url_becomes_a_file_one_pad_and_a_counted_picture\",\"terminal/serve/test_ling32_images.py::OpenAIPictures::test_the_file_is_gone_after_the_request\",\"terminal/serve/test_ling32_images.py::OpenAIPictures::test_two_pictures_keep_their_order_and_a_text_request_has_no_key\",\"terminal/serve/test_ling32_images.py::EngineErrors::test_an_engine_error_about_a_picture_is_a_plain_error_and_the_next_request_works\",\"terminal/serve/test_ling32_serve_e2e.py::LingServeE2E::test_config_thinking_on_is_the_default_and_a_request_wins\",\"terminal/serve/test_ling32_serve_e2e.py::LingServeE2E::test_responses_api_function_call_and_stream\",\"terminal/serve/test_ling32_serve_e2e.py::LingServeE2E::test_thinking_off_by_default_and_the_gen_keys\",\"terminal/serve/test_ling32_serve_e2e.py::LingServeE2E::test_thinking_on_per_request_reasoning_content\",\"terminal/serve/test_ling32_serve_e2e.py::LingServeE2E::test_tool_result_goes_back_in_ling_spelling_and_a_second_call\",\"terminal/serve/test_server.py::SamplingKeys::test_seed_fresh_on_minus_one\",\"terminal/tests/terminal/test_intel_app_install.py::CardList::test_only_linux_and_windows_with_ling_and_only_when_the_engine_is_the_intel_one\",\"terminal/tests/terminal/test_no_acquisition.py::ImportGraphTests::test_static_imports_of_the_installer_are_explicit_commands_only\",\"terminal/tests/terminal/test_launch.py::CatalogRules::test_a_mac_is_judged_by_unified_memory_and_the_words_follow\",\"terminal/tests/terminal/test_ling32_gui.py::OnAMac::test_the_mac_paths_of_setup_go_to_the_ling_installer\",\"terminal/tests/terminal/test_qwen4_launch.py::Flags::test_bad_values_are_refused_in_plain_words\",\"terminal/tests/terminal/test_recipes.py::RecipeTests::test_recipe_file_cannot_inject_shell_kind_or_symlink\"]"
+          - kind: node
+            targets: "[\"native file actions use explicit argument arrays and reject traversal and symlinks\",\"existing flat and Strata-layout weights are found; partial, wrong-header and outside symlinks are rejected\",\"the Computer use choice reaches the engine start as STRATA_RAM_KEEP_GIB (the key Qwen4 and Flash-Next use), and the person's own choice stays\"]"
+    steps:
+      - name: Validate requested SHA
+        shell: powershell
+        run: |
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') {
+              throw 'Expected a full lowercase commit SHA'
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: powershell
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) {
+              throw 'Checked-out SHA does not match request'
+          }
+      - name: Select provisioned Python
+        shell: powershell
+        run: |
+          $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Provisioned Python missing' }
+          $version = & $python --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne 'Python 3.12.10') { throw 'Unexpected Python version' }
+          Write-Output $version
+          Split-Path -Parent $python | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Isolated Python environment
+        shell: powershell
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP 'strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}'
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          (Join-Path $venv 'Scripts') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.kind == 'node'
+        with:
+          node-version: '24'
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Targeted diagnostics
+        env:
+          TARGETS: ${{ matrix.targets }}
+          KIND: ${{ matrix.kind }}
+          PYTHONIOENCODING: utf-8
+        run: |
+          @'
+          import json, os, pathlib, re, shutil, subprocess, sys, tempfile, xml.etree.ElementTree as ET
+          root = pathlib.Path.cwd()
+          targets = json.loads(os.environ["TARGETS"])
+          kind = os.environ["KIND"]
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-diagnostic-", dir=os.environ["RUNNER_TEMP"]))
+          rc = 1
+          try:
+              tmp = scratch / "tmp"
+              tmp.mkdir()
+              env = dict(os.environ, TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+              report = scratch / "result.xml"
+              log = scratch / "result.log"
+              if kind == "python":
+                  cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2", "--tb=short", "--junitxml=" + str(report), *[str(root / t.split("::")[0]) + "::" + t.split("::",1)[1] for t in targets]]
+                  cwd = root / "terminal"
+              else:
+                  cwd = root / "app" / "host"
+                  npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+                  if not npm:
+                      raise RuntimeError("npm not found")
+                  subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=cwd, env=env, check=True, timeout=900)
+                  pattern = "|".join(re.escape(t).replace(r"\ ", " ").replace(r"\-", "-") for t in targets)
+                  cmd = [shutil.which("node"), "scripts/test.mjs", "--test-name-pattern=" + pattern, "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit", "--test-reporter-destination=" + str(report)]
+                  env["STRATA_TEST_TIMEOUT_MS"] = "180000"
+              # Reuse the upstream bounded process-tree runner.
+              import runpy
+              run_cmd = runpy.run_path(str(root / "tools" / "check"))["run_cmd"]
+              code, seconds = run_cmd(cmd, str(cwd), env, 1800, str(log))
+              print("DIAGNOSTIC", kind, "requested", len(targets), "exit", code, "seconds", round(seconds,1))
+              if report.is_file():
+                  cases = list(ET.parse(report).iter("testcase"))
+                  failures = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+                  skipped = [c for c in cases if c.find("skipped") is not None]
+                  print("JUnit cases", len(cases), "failures", len(failures), "skipped", len(skipped))
+                  for c in failures:
+                      print("FAILED TEST:", c.get("classname"), c.get("name"))
+                      for child in c:
+                          if child.tag in ("failure", "error"):
+                              msg = (child.text or "") + "\n" + child.get("message", "")
+                              # Avoid printing credential-shaped values to public CI logs.
+                              msg = re.sub(r"(?i)(authorization|api[_-]?key|password|access[_-]?token)([\s\x22\x27:=]+)[^\s,;\x22\x27]+", r"\1\2[redacted]", msg)
+                              msg = re.sub(r"(?i)bearer\s+[^\s,;\x22\x27]+", "Bearer [redacted]", msg)
+                              msg = re.sub(r"(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{16,})", "[redacted]", msg)
+                              print(msg[-12000:])
+                  if kind == "python":
+                      complete = len(cases) == len(targets) and not skipped
+                  else:
+                      complete = all(any(t in (c.get("name") or "") and c.find("skipped") is None for c in cases) for t in targets)
+                  print("Target coverage:", complete)
+                  rc = 0 if code == 0 and not failures and complete else 1
+              else:
+                  print("No JUnit report produced; diagnostic incomplete")
+          finally:
+              shutil.rmtree(scratch)
+          sys.exit(rc)
+          
+          '@ | python -
+          exit $LASTEXITCODE
+      - name: Clean Python environment
+        if: always()
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP 'strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}'
+          if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
