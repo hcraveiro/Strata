@@ -91,7 +91,10 @@ jobs:
       matrix:
         include:
           - { name: Python tests/, only: py-tests }
-          - { name: Python terminal/serve/, only: py-serve }
+          - { name: Python terminal/serve/ (1 of 4), only: py-serve, shard: "1/4" }
+          - { name: Python terminal/serve/ (2 of 4), only: py-serve, shard: "2/4" }
+          - { name: Python terminal/serve/ (3 of 4), only: py-serve, shard: "3/4" }
+          - { name: Python terminal/serve/ (4 of 4), only: py-serve, shard: "4/4" }
           - { name: Python terminal/tools/, only: py-tools }
           # the desktop app's install mode for every family and machine profile (tools/release/app_mode_install_gate.py); a release runs it too (tools/packaging/release/README.md)
           - { name: app-mode install gate, only: app-gate }
@@ -146,12 +149,15 @@ jobs:
         shell: bash
         env:
           CHECK_ONLY: ${{ matrix.only }}
+          CHECK_SHARD: ${{ matrix.shard || '' }}
         run: |
           set -euo pipefail
           scratch=$(mktemp -d "$RUNNER_TEMP/strata-check.XXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
           rc=0
-          python tools/check --jobs 1 --strict --timeout-scale 2 --only "$CHECK_ONLY" --scratch "$scratch/check" --json "$scratch/result.json" || rc=$?
+          args=(--jobs 1 --strict --timeout-scale 2 --only "$CHECK_ONLY" --scratch "$scratch/check" --json "$scratch/result.json")
+          if [ -n "$CHECK_SHARD" ]; then args+=(--shard "$CHECK_SHARD"); fi
+          python tools/check "${args[@]}" || rc=$?
           if [ -f "$scratch/result.json" ]; then cat "$scratch/result.json"; else rc=1; fi
           exit "$rc"
       - name: Clean Python environment
@@ -198,28 +204,61 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) {
               throw 'Checked-out SHA does not match request'
           }
-      - name: Select provisioned Python
-        shell: powershell
+      - name: Copy protected Python distribution
         run: |
-          $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
-          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Provisioned Python missing' }
-          $version = & $python --version
-          if ($LASTEXITCODE -ne 0 -or $version -ne 'Python 3.12.10') { throw 'Unexpected Python version' }
-          Write-Output $version
-          Split-Path -Parent $python | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Isolated Python environment
-        shell: powershell
+          $ErrorActionPreference = 'Stop'
+          $source = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none'
+          $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}'
+          if (Test-Path -LiteralPath $target) { throw 'Unexpected existing runtime directory' }
+          if (-not (Test-Path -LiteralPath (Join-Path $source 'python.exe') -PathType Leaf)) { throw 'Provisioned Python missing' }
+          New-Item -ItemType Directory -Path $target | Out-Null
+          robocopy $source $target /E /COPY:DAT /DCOPY:DAT /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { throw "Python copy failed: $LASTEXITCODE" }
+          $exe = Join-Path $target 'python.exe'
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $source 'python.exe') -Algorithm SHA256).Hash) { throw 'Interpreter hash mismatch' }
+          $env:PYTHONNOUSERSITE = '1'
+          Remove-Item Env:PYTHONHOME,Env:PYTHONPATH -ErrorAction SilentlyContinue
+          & $exe -I -c "import sys, pathlib, os; p=pathlib.Path(sys.executable).resolve().parent; assert sys.version_info[:3]==(3,12,10); assert pathlib.Path(sys.prefix).resolve()==p; assert sys.prefix==sys.base_prefix; assert pathlib.Path(sys._base_executable).resolve()==pathlib.Path(sys.executable).resolve(); print('Standalone runtime:',p)"
+          if ($LASTEXITCODE -ne 0) { throw 'Copied runtime is not standalone' }
+          $site = & $exe -I -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot locate isolated site-packages' }
+          $site = [IO.Path]::GetFullPath($site)
+          $expectedSite = Join-Path $target 'Lib\site-packages'
+          if ($site -ine $expectedSite) { throw "Unexpected site-packages: $site" }
+          & $exe -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --target $site -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          $target | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          (Join-Path $target 'Scripts') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "STRATA_CI_PYTHON=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          'PYTHONNOUSERSITE=1' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Verify standalone interpreter and child imports
         run: |
-          $venv = Join-Path $env:RUNNER_TEMP 'strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}'
-          python -m venv $venv
+          @'
+          import os, sys, pathlib, subprocess, json
+          import pytest, jinja2, numpy
+          exe = pathlib.Path(os.environ["STRATA_CI_PYTHON"]).resolve()
+          root = exe.parent
+          assert pathlib.Path(sys.executable).resolve() == exe
+          assert sys.prefix == sys.base_prefix
+          for m in (pytest, jinja2, numpy):
+              assert pathlib.Path(m.__file__).resolve().is_relative_to(root), m.__file__
+          code = "import os,sys,json,jinja2,numpy; print(json.dumps(dict(pid=os.getpid(),ppid=os.getppid(),exe=sys.executable,prefix=sys.prefix,jinja=jinja2.__file__,numpy=numpy.__file__)),flush=True)"
+          env = dict(os.environ, PYTHONPATH=str(pathlib.Path.cwd()/"terminal"))
+          p = subprocess.Popen([sys.executable,"-c",code],env=env,stdout=subprocess.PIPE,text=True)
+          output,_ = p.communicate(timeout=30)
+          assert p.returncode == 0
+          data=json.loads(output)
+          assert data["pid"] == p.pid and data["ppid"] == os.getpid(), data
+          assert pathlib.Path(data["prefix"]).resolve() == root
+          for key in ("jinja","numpy"):
+              assert pathlib.Path(data[key]).resolve().is_relative_to(root), data
+          print("PASS: direct child PID, isolated imports after PYTHONPATH replacement")
+          '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          (Join-Path $venv 'Scripts') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: ${{ startsWith(matrix.only, 'host') }}
         with:
           node-version: '24'
-      - name: Python packages
-        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
       # Diagnostic, not a check: what a Windows PowerShell 5.1 child returns when its parent runs under PowerShell 7 (a user who starts
       # the app or `strata` from a PowerShell 7 window). The tests drop PowerShell 7's PSModulePath entries; the product does not yet.
       - name: PowerShell 7 parent (diagnostic)
@@ -257,8 +296,8 @@ jobs:
           } finally {
               Remove-Item -LiteralPath $scratch -Recurse -Force
           }
-      - name: Clean Python environment
+      - name: Clean copied Python
         if: always()
         run: |
-          $venv = Join-Path $env:RUNNER_TEMP 'strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}'
-          if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
+          $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}'
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }
