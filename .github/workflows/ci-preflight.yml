@@ -1,0 +1,106 @@
+name: CI preflight (fork self-hosted)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+env:
+  SOURCE_SHA: '7c98495a367b22cd968bb46f0a474058dbaf377b'
+jobs:
+  linux:
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    container: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    timeout-minutes: 30
+    steps:
+      - name: Install container tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify source and cleanroom
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 tools/check_no_ggml.py --sources
+          git --version
+          gcc --version | head -n 1
+          cmake --version | head -n 1
+          ninja --version
+      - name: Isolated Python and check discovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/strata-preflight.XXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          python3 -m venv "$scratch/venv"
+          "$scratch/venv/bin/python" --version
+          "$scratch/venv/bin/python" -m pip --version
+          "$scratch/venv/bin/python" tools/check --list
+  windows:
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Validate native account and filesystem isolation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator membership detected' }
+          if (($identity.Name -split '\\')[-1] -ne 'strata-runner') { throw 'Unexpected runner account' }
+          $denied = $false
+          try {
+              Get-ChildItem -LiteralPath 'C:\github-actions-runner\ois' -ErrorAction Stop | Out-Null
+          } catch [System.UnauthorizedAccessException] {
+              $denied = $true
+          }
+          if (-not $denied) { throw 'OIS directory readable or denial not established' }
+          git --version
+          if ($LASTEXITCODE -ne 0) { throw 'Git unavailable' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify source
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) { throw 'SHA mismatch' }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Python and toolchain discovery
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP ('strata-preflight-' + [guid]::NewGuid().ToString())
+          try {
+              python -m venv $scratch
+              if ($LASTEXITCODE -ne 0) { throw 'venv failed' }
+              $python = Join-Path $scratch 'Scripts\python.exe'
+              & $python --version
+              & $python tools/check --list
+              if ($LASTEXITCODE -ne 0) { throw 'check discovery failed' }
+              foreach ($tool in @('cmake','ninja','cl','pwsh')) {
+                  if (Get-Command $tool -ErrorAction SilentlyContinue) { Write-Output "$tool : FOUND" }
+                  else { Write-Output "$tool : NOT ON PATH" }
+              }
+              $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+              if (Test-Path -LiteralPath $vswhere) {
+                  $found = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+                  if ($found) { Write-Output "MSVC installation: $found" }
+                  else { Write-Output 'MSVC installation: NOT FOUND' }
+              } else { Write-Output 'MSVC installation: NOT FOUND' }
+          } finally {
+              if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+          }
