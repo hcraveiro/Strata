@@ -123,14 +123,17 @@ jobs:
               rc,secs=check["run_cmd"]([node,"--test","--test-timeout=180000","--test-concurrency=1","--test-reporter=spec",*paths],str(host),env,600,str(log))
               print("NODE EXIT",rc,"seconds",round(secs,1),flush=True)
               lines=log.read_text(encoding="utf-8",errors="replace").splitlines()
-              import re
               counts={}
+              symbols={"\u2714":"PASS","\u2713":"PASS","\u2716":"FAIL","\u2717":"FAIL","\u2139":"INFO"}
               for line in lines:
-                  if len(line)<500 and (line.startswith(("✔","✖","ℹ","✓","✗")) or "Computer use choice reaches" in line):
-                      safe=line.replace("✔","PASS").replace("✓","PASS").replace("✖","FAIL").replace("✗","FAIL").replace("ℹ","INFO")
+                  line=line.strip()
+                  prefix=line[:1]
+                  if prefix in symbols and len(line)<500:
+                      safe=symbols[prefix]+" "+line[1:].lstrip()
                       print(safe.encode("ascii","backslashreplace").decode("ascii"),flush=True)
-                  m=re.match(r"^ℹ (tests|pass|fail|cancelled|skipped|todo) (\d+)$",line.strip())
-                  if m: counts[m[1]]=int(m[2])
+                  parts=line.split()
+                  if len(parts)==3 and parts[0]=="\u2139" and parts[1] in ("tests","pass","fail","cancelled","skipped","todo") and parts[2].isdigit():
+                      counts[parts[1]]=int(parts[2])
               print("NODE COUNTS",json.dumps(counts),flush=True)
               complete=counts.get("tests")==46 and counts.get("pass")==46 and all(counts.get(k)==0 for k in ("fail","cancelled","skipped","todo"))
               sys.exit(0 if rc==0 and complete else 1)
