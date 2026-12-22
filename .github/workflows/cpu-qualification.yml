@@ -66,6 +66,19 @@ jobs:
           if [ -f "$scratch/result.json" ]; then cat "$scratch/result.json"; else rc=1; fi
           if [ "$rc" -ne 0 ] && [ -f "$scratch/check/cmake-cpu.log" ]; then
               tail -n 100 "$scratch/check/cmake-cpu.log"
+              if [ -f "$scratch/check/ctest.xml" ]; then
+                  "$scratch/venv/bin/python" - "$scratch/check/ctest.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          for case in ET.parse(sys.argv[1]).iter("testcase"):
+              if case.find("failure") is not None or case.find("error") is not None:
+                  print("FAILED TEST:", case.get("name"))
+                  for child in case:
+                      if child.tag in ("failure", "error", "system-out", "system-err"):
+                          print(child.tag, child.attrib, (child.text or "")[-20000:])
+          PY
+              fi
           fi
           exit "$rc"
   windows:
