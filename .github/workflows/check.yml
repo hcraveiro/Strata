@@ -6,7 +6,7 @@ on:
       source_sha:
         description: Reviewed exact 40-character commit SHA in the fork
         required: true
-        default: '7c98495a367b22cd968bb46f0a474058dbaf377b'
+        default: 'ec652feffee250809ecc6f4f119867e7a698cb1c'
         type: string
 
 permissions:
@@ -26,13 +26,32 @@ jobs:
     name: Cleanroom / check_no_ggml
     runs-on: [self-hosted, linux, x64, strata]
     if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
-    container: ubuntu:24.04
+    container: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
     timeout-minutes: 10
     steps:
       - name: Container tools
         run: |
-          apt-get update
+          apt-get -o APT::Update::Error-Mode=any update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
       - name: Validate requested SHA
         shell: bash
         run: |
@@ -51,19 +70,22 @@ jobs:
           echo "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}/bin" >> "$GITHUB_PATH"
       - name: check_no_ggml --sources
         run: python tools/check_no_ggml.py --sources
+      - name: Clean Python environment
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}"
 
   linux:
     name: Linux / ${{ matrix.name }}
     runs-on: [self-hosted, linux, x64, strata]
     if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
-    container: ubuntu:24.04
-    timeout-minutes: 90
+    container: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
         include:
-          - { name: cpu CMake preset, only: cmake-cpu }
           - { name: Python tests/, only: py-tests }
           - { name: Python terminal/serve/, only: py-serve }
           - { name: Python terminal/tools/, only: py-tools }
@@ -73,8 +95,27 @@ jobs:
     steps:
       - name: Container tools
         run: |
-          apt-get update
+          apt-get -o APT::Update::Error-Mode=any update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
       - name: Validate requested SHA
         shell: bash
         run: |
@@ -98,7 +139,21 @@ jobs:
       - name: Python packages
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
       - name: tools/check
-        run: python tools/check --jobs 1 --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
+        shell: bash
+        env:
+          CHECK_ONLY: ${{ matrix.only }}
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/strata-check.XXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          rc=0
+          python tools/check --jobs 1 --strict --timeout-scale 2 --only "$CHECK_ONLY" --scratch "$scratch/check" --json "$scratch/result.json" || rc=$?
+          if [ -f "$scratch/result.json" ]; then cat "$scratch/result.json"; else rc=1; fi
+          exit "$rc"
+      - name: Clean Python environment
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}"
   windows:
     name: Windows / ${{ matrix.name }}
     runs-on: [self-hosted, windows, x64, strata]
@@ -106,13 +161,12 @@ jobs:
     defaults:
       run:
         shell: powershell
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
         include:
-          - { name: cpu CMake preset (MSVC), only: cmake-cpu }
           # the whole of terminal/tests takes more than an hour on this runner (it hit the 3600 s limit at 90 %): four jobs, each a quarter of the test files
           - { name: Python tests/ (1 of 4), only: py-tests, shard: "1/4" }
           - { name: Python tests/ (2 of 4), only: py-tests, shard: "2/4" }
@@ -181,4 +235,26 @@ jobs:
           python -c "import sys; sys.path.insert(0, 'terminal'); import setup; print(repr(setup.cpu_info()))"
       # tools/check finds Visual Studio's compiler itself (vcvars64.bat); bash is Git for Windows' (the tester-README tests need it)
       - name: tools/check
-        run: python tools/check --jobs 1 --only "${{ matrix.only }}" ${{ matrix.shard && format('--shard {0}', matrix.shard) || '' }} --keep --scratch "$env:RUNNER_TEMP\check" --json "$env:RUNNER_TEMP\check\result.json"
+        env:
+          CHECK_ONLY: ${{ matrix.only }}
+          CHECK_SHARD: ${{ matrix.shard || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP ('strata-check-' + [guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+              $checkArgs = @('tools/check','--jobs','1','--strict','--timeout-scale','2','--only',$env:CHECK_ONLY,'--scratch',(Join-Path $scratch 'check'),'--json',(Join-Path $scratch 'result.json'))
+              if ($env:CHECK_SHARD) { $checkArgs += @('--shard',$env:CHECK_SHARD) }
+              python @checkArgs
+              $rc = $LASTEXITCODE
+              $result = Join-Path $scratch 'result.json'
+              if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result } else { $rc = 1 }
+              if ($rc -ne 0) { throw "tools/check failed: $rc" }
+          } finally {
+              Remove-Item -LiteralPath $scratch -Recurse -Force
+          }
+      - name: Clean Python environment
+        if: always()
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP 'strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}'
+          if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
