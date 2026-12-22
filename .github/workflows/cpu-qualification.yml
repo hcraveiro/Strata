@@ -1,0 +1,141 @@
+name: CPU qualification (fork self-hosted)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+env:
+  SOURCE_SHA: '7c98495a367b22cd968bb46f0a474058dbaf377b'
+jobs:
+  linux:
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    container: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    timeout-minutes: 90
+    steps:
+      - name: Install container tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify source and cleanroom
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 tools/check_no_ggml.py --sources
+          git --version
+          gcc --version | head -n 1
+          cmake --version | head -n 1
+          ninja --version
+      - name: Build and test CPU
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/strata-cpu.XXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          python3 -m venv "$scratch/venv"
+          rc=0
+          "$scratch/venv/bin/python" tools/check --only cmake-cpu --jobs 1 --strict --timeout-scale 2 --scratch "$scratch/check" --json "$scratch/result.json" || rc=$?
+          if [ -f "$scratch/result.json" ]; then cat "$scratch/result.json"; else rc=1; fi
+          if [ "$rc" -ne 0 ] && [ -f "$scratch/check/cmake-cpu.log" ]; then
+              tail -n 100 "$scratch/check/cmake-cpu.log"
+          fi
+          exit "$rc"
+  windows:
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Validate native account and filesystem isolation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator membership detected' }
+          if (($identity.Name -split '\\')[-1] -ne 'strata-runner') { throw 'Unexpected runner account' }
+          $denied = $false
+          try {
+              Get-ChildItem -LiteralPath 'C:\github-actions-runner\ois' -ErrorAction Stop | Out-Null
+          } catch [System.UnauthorizedAccessException] {
+              $denied = $true
+          }
+          if (-not $denied) { throw 'OIS directory readable or denial not established' }
+          git --version
+          if ($LASTEXITCODE -ne 0) { throw 'Git unavailable' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify source
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) { throw 'SHA mismatch' }
+      - name: Select provisioned Python
+        shell: powershell
+        run: |
+          $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Provisioned Python missing' }
+          $version = & $python --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne 'Python 3.12.10') { throw 'Unexpected Python version' }
+          Write-Output $version
+          Split-Path -Parent $python | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build and test CPU
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP ('strata-cpu-' + [guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+              python -m venv (Join-Path $scratch 'venv')
+              if ($LASTEXITCODE -ne 0) { throw 'venv failed' }
+              $python = Join-Path $scratch 'venv\Scripts\python.exe'
+              cmake --version
+              if ($LASTEXITCODE -ne 0) { throw 'CMake failed' }
+              ninja --version
+              if ($LASTEXITCODE -ne 0) { throw 'Ninja failed' }
+              $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+              $version = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+              if ($LASTEXITCODE -ne 0 -or -not $version) { throw 'MSVC not found' }
+              Write-Output "Visual Studio installation version: $version"
+              & $python tools/check --only cmake-cpu --jobs 1 --strict --timeout-scale 2 --scratch (Join-Path $scratch 'check') --json (Join-Path $scratch 'result.json')
+              $rc = $LASTEXITCODE
+              $result = Join-Path $scratch 'result.json'
+              if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result }
+              else { $rc = 1 }
+              if ($rc -ne 0) {
+                  $log = Join-Path $scratch 'check\cmake-cpu.log'
+                  if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 100 }
+                  throw "CPU qualification failed: $rc"
+              }
+          } finally {
+              Remove-Item -LiteralPath $scratch -Recurse -Force
+          }
