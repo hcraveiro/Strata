@@ -1,0 +1,272 @@
+name: Process lifecycle diagnostics (fork self-hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '1'
+  CTEST_PARALLEL_LEVEL: '2'
+  SOURCE_SHA: 'ec652feffee250809ecc6f4f119867e7a698cb1c'
+
+jobs:
+  linux:
+    name: Linux lifecycle (${{ matrix.init || 'default' }})
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    container:
+      image: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+      options: ${{ matrix.init }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        init: ['', '--init']
+    steps:
+      - name: Container tools
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Isolated Python environment
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}"
+          echo "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}/bin" >> "$GITHUB_PATH"
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Lifecycle probes and targeted tests
+        env:
+          TARGETS: "[\"terminal/tools/test_mtp_fetch.py::OneAtATime::test_a_download_ends_with_the_process_that_started_it\",\"terminal/tools/test_mtp_fetch.py::OneAtATime::test_the_shell_style_flag_still_follows_a_direct_parent\",\"terminal/tests/terminal/test_lifecycle_matrix.py::LifecycleMatrix::test_runtime_owner_killed\",\"terminal/tests/terminal/test_runtime.py::RuntimeTests::test_hard_killed_host_child_exits_and_next_start_recovers_private_state\"]"
+          PYTHONIOENCODING: utf-8
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, subprocess, sys, tempfile, time, shutil, runpy
+          root = pathlib.Path.cwd()
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-lifecycle-", dir=os.environ["RUNNER_TEMP"]))
+          base = getattr(sys, "_base_executable", sys.executable)
+          print("Python", sys.executable, "base", base, "platform", sys.platform, flush=True)
+          def state(pid):
+              if os.name == "nt":
+                  import ctypes
+                  k = ctypes.windll.kernel32
+                  k.OpenProcess.restype = ctypes.c_void_p
+                  k.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+                  k.CloseHandle.argtypes = (ctypes.c_void_p,)
+                  h = k.OpenProcess(0x00100000, False, pid)
+                  if not h:
+                      return "absent-or-denied"
+                  try:
+                      return {0:"exited",258:"running"}.get(k.WaitForSingleObject(h,0),"unknown")
+                  finally:
+                      k.CloseHandle(h)
+              try:
+                  return pathlib.Path("/proc/%d/stat" % pid).read_text().rsplit(")",1)[1].split()[0]
+              except FileNotFoundError:
+                  return "absent"
+          def probe(exe, explicit):
+              # Both Popen PID and real interpreter PID are recorded; no unrelated process is targeted.
+              child = "import os,sys,time,json; sys.path.insert(0,%r); from exit_with_parent import exit_with_parent; armed=exit_with_parent(poll=.2); print(json.dumps(dict(pid=os.getpid(),ppid=os.getppid(),armed=armed)),flush=True); time.sleep(8)" % str(root/"terminal"/"tools")
+              parent = "import os,sys,subprocess,json; env=dict(os.environ,STRATA_EXIT_WITH_PARENT=%s); p=subprocess.Popen([%r,'-c',%r],env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True); print(json.dumps(dict(parent=os.getpid(),spawned=p.pid,child=json.loads(p.stdout.readline()))),flush=True); os._exit(0)" % ("str(os.getpid())" if explicit else "'1'",exe,child)
+              r = subprocess.run([sys.executable,"-c",parent],capture_output=True,text=True,timeout=20)
+              if r.returncode != 0:
+                  raise RuntimeError("parent probe failed")
+              d=json.loads(r.stdout.splitlines()[0])
+              print("PROBE", json.dumps(d), "explicit", explicit, "interpreter", exe, flush=True)
+              for i in range(10):
+                  print("STATE", i, {str(pid):state(pid) for pid in set([d["spawned"],d["child"]["pid"]])},flush=True)
+                  time.sleep(1)
+          try:
+              if os.name != "nt":
+                  print("PID1",pathlib.Path("/proc/1/comm").read_text().strip(),flush=True)
+              for exe in dict.fromkeys([sys.executable,base]):
+                  for explicit in (False,True):
+                      probe(exe,explicit)
+              tmp=scratch/"tmp"
+              tmp.mkdir()
+              env=dict(os.environ,TMP=str(tmp),TEMP=str(tmp),TMPDIR=str(tmp),PYTHONUTF8="1",PYTHONDONTWRITEBYTECODE="1",PYTHONUNBUFFERED="1")
+              targets=json.loads(os.environ["TARGETS"])
+              report=scratch/"result.xml"
+              log=scratch/"result.log"
+              cmd=[sys.executable,"-m","pytest","-q","-p","no:cacheprovider","--tb=short","--junitxml="+str(report),*[str(root / t.split("::")[0])+"::"+t.split("::",1)[1] for t in targets]]
+              rc,secs=runpy.run_path(str(root/"tools"/"check"))["run_cmd"](cmd,str(root/"terminal"),env,900,str(log))
+              import xml.etree.ElementTree as ET
+              print("TEST EXIT",rc,"seconds",secs,flush=True)
+              if report.is_file():
+                  cases=list(ET.parse(report).iter("testcase"))
+                  for c in cases:
+                      print("CASE",c.get("classname"),c.get("name"),"FAIL" if c.find("failure") is not None or c.find("error") is not None else "SKIP" if c.find("skipped") is not None else "PASS")
+                      for child in c:
+                          if child.tag in ("failure","error"):
+                              print((child.text or "")[-4000:])
+                  if len(cases)!=len(targets) or any(c.find("skipped") is not None for c in cases):
+                      raise RuntimeError("Incomplete target coverage")
+              else:
+                  raise RuntimeError("No test report")
+              sys.exit(0 if rc==0 else 1)
+          finally:
+              shutil.rmtree(scratch)
+          PY
+      - name: Clean Python environment
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}"
+  windows:
+    name: windows lifecycle diagnostics
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    defaults:
+      run:
+        shell: powershell
+    timeout-minutes: 30
+    steps:
+      - name: Validate requested SHA
+        shell: powershell
+        run: |
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') {
+              throw 'Expected a full lowercase commit SHA'
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: powershell
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) {
+              throw 'Checked-out SHA does not match request'
+          }
+      - name: Select provisioned Python
+        shell: powershell
+        run: |
+          $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Provisioned Python missing' }
+          $version = & $python --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne 'Python 3.12.10') { throw 'Unexpected Python version' }
+          Write-Output $version
+          Split-Path -Parent $python | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Isolated Python environment
+        shell: powershell
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP 'strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}'
+          python -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          (Join-Path $venv 'Scripts') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Lifecycle probes and targeted tests
+        env:
+          TARGETS: "[\"terminal/tools/test_exit_with_parent.py::ExitWithParent::test_a_packer_ends_with_the_process_that_started_it\",\"terminal/tools/test_exit_with_parent.py::ExitWithParent::test_the_control_cli_ends_with_the_host_that_started_it\",\"terminal/serve/test_inkling_slot_routing.py::SlotRouting::test_a_chat_reuses_its_prompt_one_slot_and_two\",\"terminal/serve/test_ling32_images.py::OpenAIPictures::test_a_data_url_becomes_a_file_one_pad_and_a_counted_picture\",\"terminal/serve/test_ling32_serve_e2e.py::LingServeE2E::test_config_thinking_on_is_the_default_and_a_request_wins\",\"terminal/serve/test_ling32_serve_e2e.py::LingServeE2E::test_tool_result_goes_back_in_ling_spelling_and_a_second_call\"]"
+          PYTHONIOENCODING: utf-8
+        run: |
+          @'
+          import json, os, pathlib, subprocess, sys, tempfile, time, shutil, runpy
+          root = pathlib.Path.cwd()
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-lifecycle-", dir=os.environ["RUNNER_TEMP"]))
+          base = getattr(sys, "_base_executable", sys.executable)
+          print("Python", sys.executable, "base", base, "platform", sys.platform, flush=True)
+          def state(pid):
+              if os.name == "nt":
+                  import ctypes
+                  k = ctypes.windll.kernel32
+                  k.OpenProcess.restype = ctypes.c_void_p
+                  k.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+                  k.CloseHandle.argtypes = (ctypes.c_void_p,)
+                  h = k.OpenProcess(0x00100000, False, pid)
+                  if not h:
+                      return "absent-or-denied"
+                  try:
+                      return {0:"exited",258:"running"}.get(k.WaitForSingleObject(h,0),"unknown")
+                  finally:
+                      k.CloseHandle(h)
+              try:
+                  return pathlib.Path("/proc/%d/stat" % pid).read_text().rsplit(")",1)[1].split()[0]
+              except FileNotFoundError:
+                  return "absent"
+          def probe(exe, explicit):
+              # Both Popen PID and real interpreter PID are recorded; no unrelated process is targeted.
+              child = "import os,sys,time,json; sys.path.insert(0,%r); from exit_with_parent import exit_with_parent; armed=exit_with_parent(poll=.2); print(json.dumps(dict(pid=os.getpid(),ppid=os.getppid(),armed=armed)),flush=True); time.sleep(8)" % str(root/"terminal"/"tools")
+              parent = "import os,sys,subprocess,json; env=dict(os.environ,STRATA_EXIT_WITH_PARENT=%s); p=subprocess.Popen([%r,'-c',%r],env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True); print(json.dumps(dict(parent=os.getpid(),spawned=p.pid,child=json.loads(p.stdout.readline()))),flush=True); os._exit(0)" % ("str(os.getpid())" if explicit else "'1'",exe,child)
+              r = subprocess.run([sys.executable,"-c",parent],capture_output=True,text=True,timeout=20)
+              if r.returncode != 0:
+                  raise RuntimeError("parent probe failed")
+              d=json.loads(r.stdout.splitlines()[0])
+              print("PROBE", json.dumps(d), "explicit", explicit, "interpreter", exe, flush=True)
+              for i in range(10):
+                  print("STATE", i, {str(pid):state(pid) for pid in set([d["spawned"],d["child"]["pid"]])},flush=True)
+                  time.sleep(1)
+          try:
+              if os.name != "nt":
+                  print("PID1",pathlib.Path("/proc/1/comm").read_text().strip(),flush=True)
+              for exe in dict.fromkeys([sys.executable,base]):
+                  for explicit in (False,True):
+                      probe(exe,explicit)
+              tmp=scratch/"tmp"
+              tmp.mkdir()
+              env=dict(os.environ,TMP=str(tmp),TEMP=str(tmp),TMPDIR=str(tmp),PYTHONUTF8="1",PYTHONDONTWRITEBYTECODE="1",PYTHONUNBUFFERED="1")
+              targets=json.loads(os.environ["TARGETS"])
+              report=scratch/"result.xml"
+              log=scratch/"result.log"
+              cmd=[sys.executable,"-m","pytest","-q","-p","no:cacheprovider","--tb=short","--junitxml="+str(report),*[str(root / t.split("::")[0])+"::"+t.split("::",1)[1] for t in targets]]
+              rc,secs=runpy.run_path(str(root/"tools"/"check"))["run_cmd"](cmd,str(root/"terminal"),env,900,str(log))
+              import xml.etree.ElementTree as ET
+              print("TEST EXIT",rc,"seconds",secs,flush=True)
+              if report.is_file():
+                  cases=list(ET.parse(report).iter("testcase"))
+                  for c in cases:
+                      print("CASE",c.get("classname"),c.get("name"),"FAIL" if c.find("failure") is not None or c.find("error") is not None else "SKIP" if c.find("skipped") is not None else "PASS")
+                      for child in c:
+                          if child.tag in ("failure","error"):
+                              print((child.text or "")[-4000:])
+                  if len(cases)!=len(targets) or any(c.find("skipped") is not None for c in cases):
+                      raise RuntimeError("Incomplete target coverage")
+              else:
+                  raise RuntimeError("No test report")
+              sys.exit(0 if rc==0 else 1)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | python -
+          exit $LASTEXITCODE
+      - name: Clean Python environment
+        if: always()
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP 'strata-python-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index || 0 }}'
+          if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
