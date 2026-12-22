@@ -19,8 +19,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          apt-get update
+          apt-get -o APT::Update::Error-Mode=any update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ env.SOURCE_SHA }}
@@ -77,9 +96,15 @@ jobs:
         run: |
           $actual = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) { throw 'SHA mismatch' }
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.12'
+      - name: Select provisioned Python
+        shell: powershell
+        run: |
+          $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Provisioned Python missing' }
+          $version = & $python --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne 'Python 3.12.10') { throw 'Unexpected Python version' }
+          Write-Output $version
+          Split-Path -Parent $python | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Python and toolchain discovery
         run: |
           $ErrorActionPreference = 'Stop'
@@ -89,6 +114,9 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw 'venv failed' }
               $python = Join-Path $scratch 'Scripts\python.exe'
               & $python --version
+              if ($LASTEXITCODE -ne 0) { throw 'venv Python failed' }
+              & $python -m pip --version
+              if ($LASTEXITCODE -ne 0) { throw 'venv pip failed' }
               & $python tools/check --list
               if ($LASTEXITCODE -ne 0) { throw 'check discovery failed' }
               foreach ($tool in @('cmake','ninja','cl','pwsh')) {

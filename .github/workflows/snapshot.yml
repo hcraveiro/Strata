@@ -94,9 +94,15 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) {
               throw 'Checked-out SHA does not match request'
           }
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.12'
+      - name: Select provisioned Python
+        shell: powershell
+        run: |
+          $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Provisioned Python missing' }
+          $version = & $python --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne 'Python 3.12.10') { throw 'Unexpected Python version' }
+          Write-Output $version
+          Split-Path -Parent $python | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Isolated Python environment
         shell: powershell
         run: |
