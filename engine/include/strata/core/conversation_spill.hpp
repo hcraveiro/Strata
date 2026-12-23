@@ -1118,6 +1118,10 @@ public:
                queue_.empty() && !busy_;
     }
     bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !busy_; }
+    bool quiescent() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return !stop_ && queue_.empty() && !busy_ && !inflight_ && done_.empty();
+    }
     /// #9664: until a written image is ready to hand back (take_done) or nothing is left to write.  True: one is ready (already
     /// done ones count, so it returns at once); false: the writer is idle (or stopping) with none - waiting gives nothing back.
     bool wait_done() {

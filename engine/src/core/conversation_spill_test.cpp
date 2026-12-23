@@ -626,6 +626,19 @@ int main() {
             g5.release();
             check(w.wait_idle_until(std::chrono::steady_clock::now() + 5s) && w.idle(), "wait_idle_until succeeds once idle");
         }
+        {
+            Gate g6;
+            BackgroundWriter<int> w([&](const int&) -> uint64_t { g6.enter(); return 1; });
+            check(w.quiescent(), "explicit admission: idle empty writer");
+            w.push(7);
+            g6.wait_entered(1);
+            check(!w.quiescent(), "explicit admission: in-flight writer refused");
+            g6.release();
+            w.wait_idle();
+            check(!w.quiescent(), "explicit admission: completed but unclaimed image refused");
+            check(w.take_done().size() == 1 && w.quiescent(),
+                  "explicit admission: writer quiescent after reclaim");
+        }
         // a SavedConversation through the real SSD tier, while the serve thread matches and takes by serial
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
             SavedConversation s;

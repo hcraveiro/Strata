@@ -21967,7 +21967,11 @@ int main(int argc, char** argv) {
             if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
                 std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
         }
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        const bool explicit_spill_supported = conversations.enabled() && spill.enabled() &&
+            spill.persistent() && spill_id.has_value() && stages.empty() && !multi_gpu &&
+            o.batch <= 0 && o.prompt_cache > 0;
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,
+                    explicit_spill_supported ? " spill_parked" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -26925,6 +26929,72 @@ int main(int argc, char** argv) {
                 }
             }
             err.clear();
+            // Explicit spill uses the serve thread's exclusive ownership. A queued
+            // request at admission refuses the command; later arrivals wait in FIFO
+            // order until the terminal answer, even if the initiating client leaves.
+            if (line == "SPILL_PARKED" || line.rfind("SPILL_PARKED ", 0) == 0) {
+                auto refuse_spill = [](const char* reason) {
+                    std::printf("SPILL_ERR %s\n", reason);
+                    std::fflush(stdout);
+                };
+                if (line != "SPILL_PARKED") { refuse_spill("invalid arguments"); continue; }
+                if (!explicit_spill_supported || !spill.enabled() || !spill.persistent() ||
+                    batch_on() || !spill_id) {
+                    refuse_spill("unsupported");
+                    continue;
+                }
+                bool queued = false;
+                {
+                    std::lock_guard<std::mutex> lk(in_mu);
+                    queued = !in_lines.empty() || in_eof;
+                }
+                if (queued || (spill_writer && !spill_writer->quiescent())) {
+                    refuse_spill("busy");
+                    continue;
+                }
+                auto blocking = [&](const char* phase, uint64_t bytes) {
+                    const auto seconds = strata::core::session_phase_limit_s(bytes);
+                    strata::core::progress_at(phase);
+                    strata::core::progress_allow(seconds);
+                    std::printf("SWAIT %s %lld\n", phase, (long long) seconds);
+                    std::fflush(stdout);
+                };
+                auto moving = [&](uint64_t done, uint64_t total) {
+                    strata::core::progress_at("explicit spill, MiB", (int64_t)(done >> 20));
+                    strata::core::progress_allow(0);
+                    std::printf("SESSION %llu %llu\n", (unsigned long long) done, (unsigned long long) total);
+                    std::fflush(stdout);
+                };
+                try {
+                    // Confirm outstanding DMA completion before inspecting host state.
+                    // No eviction, pool trimming or live-session capture is requested.
+                    blocking("spill_join", 0);
+                    if (!strata::core::conversation_checkpoint_join(nullptr) ||
+                        !strata::core::conversation_park_join()) {
+                        refuse_spill("async copy failed");
+                        continue;
+                    }
+                    strata::core::progress_allow(0);
+                    strata::core::SessionWriteOptions opt;
+                    opt.progress = moving;
+                    opt.phase = blocking;
+                    const uint64_t floor = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
+                    auto result = strata::core::spill_parked_explicit(conversations, spill, *spill_id, floor, opt, opt);
+                    std::string reason = result.error;
+                    for (char& ch : reason) if (ch == '\r' || ch == '\n') ch = ' ';
+                    // Counts and bytes remain available after partial success.
+                    std::printf("SPILL_DONE %zu %zu %zu %llu %llu %d %d %s\n",
+                                result.candidates, result.transferred, result.remaining,
+                                (unsigned long long) result.logical_bytes_removed,
+                                (unsigned long long) result.session_bytes_written,
+                                result.cleanup_failed ? 1 : 0, result.release_failed ? 1 : 0,
+                                reason.empty() ? "ok" : reason.c_str());
+                    std::fflush(stdout);
+                } catch (...) {
+                    refuse_spill("operation exception; inspect cache state");
+                }
+                continue;
+            }
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
             // RESTORED <tokens> <bytes> <ms>; SERR <invalid|storage|memory|io> <published 0|1> <reason> for a refusal
