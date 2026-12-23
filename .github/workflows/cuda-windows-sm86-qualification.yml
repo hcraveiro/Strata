@@ -83,7 +83,10 @@ jobs:
               matches=[line for line in elf.splitlines() if "sm_86" in line]
               assert matches,"SM86 cubin missing"
               print("\n".join(matches[:5]),flush=True)
-              deps=subprocess.check_output(["dumpbin","/DEPENDENTS",str(binary)],env=env,text=True,errors="replace",timeout=120)
+              dumpbin=shutil.which("dumpbin",path=env["PATH"])
+              assert dumpbin and pathlib.Path(dumpbin).is_file()
+              deps=subprocess.check_output([dumpbin,"/DEPENDENTS",str(binary)],env=env,text=True,errors="replace",timeout=120)
+              print(deps.encode("ascii","backslashreplace").decode("ascii"),flush=True)
               assert not re.search(r"(?im)^\s*[^\r\n]*(?:ggml|mmq)[^\r\n]*\.dll\s*$",deps)
               print("CUDA Windows SM86 compile/link PASS (no GPU execution)",flush=True)
           finally:
