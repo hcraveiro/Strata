@@ -141,7 +141,7 @@ class Slots(unittest.TestCase):
         self.engine.can_spill_parked = True
         self.addCleanup(setattr, self.engine, "can_spill_parked", False)
         path = "/v1/conversation-cache/spill"
-        body = {"operation_id": "a" * 32}
+        body = {"operation_id": "a" * 32, "server_instance": self.svc.explicit_spill_epoch}
         self.svc.explicit_spill_operations.clear()
         headers = {"Content-Type": "application/json", "Authorization": "Bearer spill-test-key"}
         self.assertEqual(self.post(path, {})[0], 401)
@@ -153,9 +153,9 @@ class Slots(unittest.TestCase):
             self.assertEqual(self.post(path, body, headers)[0], 409)
         finally:
             self.svc.fifo.release()
-        self.engine.script = ["SWAIT spill_join 60\n", "SESSION 0 100\n",
-                              "SESSION 100 100\n", "SESSION 0 20\n",
-                              "SESSION 20 20\n", "SPILL_DONE 2 1 1 80 100 0 0 capacity\n"]
+        self.engine.script = ["SWAIT spill_join 60\n", "SPILL_FILE session 0 100\n",
+                              "SPILL_FILE session 100 100\n", "SPILL_FILE metadata 0 20\n",
+                              "SPILL_FILE metadata 20 20\n", "SPILL_DONE 2 1 1 80 100 0 0 capacity\n"]
         status, body = self.post(path, body, headers)
         self.assertEqual(status, 200, body)
         self.assertEqual(body["status"], "partial")
@@ -164,7 +164,7 @@ class Slots(unittest.TestCase):
         self.assertEqual(self.svc.admission_reserved, 0)
         self.assertFalse(self.svc.status["busy"])
         self.assertEqual(self.svc.last_explicit_spill["transferred"], 1)
-        status, repeat = self.post(path, {"operation_id": "a" * 32}, headers)
+        status, repeat = self.post(path, {"operation_id": "a" * 32, "server_instance": self.svc.explicit_spill_epoch}, headers)
         self.assertEqual(status, 200)
         self.assertEqual(repeat, body)
         self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
@@ -181,9 +181,9 @@ class Slots(unittest.TestCase):
         path = "/v1/conversation-cache/spill"
         op = "b" * 32
         headers = {"Content-Type": "application/json", "Authorization": "Bearer spill-test-key"}
-        self.engine.script = ["SESSION 0 100\n", 1.0, "SESSION 100 100\n",
-                              "SESSION 0 20\n", "SESSION 20 20\n", "SPILL_DONE 1 1 0 80 100 0 0 ok\n"]
-        payload = json.dumps({"operation_id": op}).encode()
+        self.engine.script = ["SPILL_FILE session 0 100\n", 1.0, "SPILL_FILE session 100 100\n",
+                              "SPILL_FILE metadata 0 20\n", "SPILL_FILE metadata 20 20\n", "SPILL_DONE 1 1 0 80 100 0 0 ok\n"]
+        payload = json.dumps({"operation_id": op, "server_instance": self.svc.explicit_spill_epoch}).encode()
         with socket.create_connection(("127.0.0.1", self.httpd.server_address[1]), timeout=5) as conn:
             conn.sendall((f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.httpd.server_address[1]}\r\n"
                           f"Authorization: Bearer spill-test-key\r\nContent-Type: application/json\r\n"
@@ -194,7 +194,7 @@ class Slots(unittest.TestCase):
             self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
         self.assertFalse(self.svc.fifo.acquire(blocking=False))
         self.assertEqual(self.svc.admission_reserved, 1)
-        self.assertEqual(self.post(path, {"operation_id": "c" * 32}, headers)[0], 409)
+        self.assertEqual(self.post(path, {"operation_id": "c" * 32, "server_instance": self.svc.explicit_spill_epoch}, headers)[0], 409)
         deadline = time.monotonic() + 5
         while self.svc.admission_reserved and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -203,14 +203,23 @@ class Slots(unittest.TestCase):
             result = json.loads(response.read())
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["transferred"], 1)
-        self.assertEqual(self.post(path, {"operation_id": op}, headers), (200, result))
+        self.assertEqual(self.post(path, {"operation_id": op, "server_instance": self.svc.explicit_spill_epoch}, headers), (200, result))
         self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
+
+    def test_explicit_spill_reordered_file_kind_rejected(self):
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        from serve.server import EngineDied
+        self.engine.script = ["SPILL_FILE metadata 0 20\n"]
+        with self.assertRaises(EngineDied):
+            self.engine.spill_parked()
+        self.assertTrue(self.engine.ended)
 
     def test_explicit_spill_result_requires_completed_file_pair(self):
         self.engine.can_spill_parked = True
         self.addCleanup(setattr, self.engine, "can_spill_parked", False)
         from serve.server import EngineDied
-        self.engine.script = ["SESSION 0 100\n", "SESSION 100 100\n",
+        self.engine.script = ["SPILL_FILE session 0 100\n", "SPILL_FILE session 100 100\n",
                               "SPILL_DONE 1 1 0 80 100 0 0 ok\n"]
         with self.assertRaises(EngineDied):
             self.engine.spill_parked()
@@ -219,7 +228,7 @@ class Slots(unittest.TestCase):
     def test_explicit_spill_errors_are_redacted_and_classified(self):
         self.engine.can_spill_parked = True
         self.addCleanup(setattr, self.engine, "can_spill_parked", False)
-        for reason, code in (("explicit spill: insufficient SSD capacity", 507),
+        for reason, code in (("capacity", 507),
                              ("session file: /private/path: write failed", 500)):
             self.fresh_engine()
             self.engine.script = [f"SPILL_DONE 1 0 1 0 0 0 0 {reason}\n"]
@@ -231,7 +240,7 @@ class Slots(unittest.TestCase):
     def test_explicit_spill_bad_protocol_ends_engine(self):
         self.engine.can_spill_parked = True
         self.addCleanup(setattr, self.engine, "can_spill_parked", False)
-        self.engine.script = ["SESSION 0 100\n", "SESSION 101 100\n"]
+        self.engine.script = ["SPILL_FILE session 0 100\n", "SPILL_FILE session 101 100\n"]
         from serve.server import EngineDied
         with self.assertRaises(EngineDied):
             self.engine.spill_parked()

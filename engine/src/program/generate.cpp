@@ -26959,10 +26959,10 @@ int main(int argc, char** argv) {
                     std::printf("SWAIT %s %lld\n", phase, (long long) seconds);
                     std::fflush(stdout);
                 };
-                auto moving = [&](uint64_t done, uint64_t total) {
+                auto moving = [&](const char* kind, uint64_t done, uint64_t total) {
                     strata::core::progress_at("explicit spill, MiB", (int64_t)(done >> 20));
                     strata::core::progress_allow(0);
-                    std::printf("SESSION %llu %llu\n", (unsigned long long) done, (unsigned long long) total);
+                    std::printf("SPILL_FILE %s %llu %llu\n", kind, (unsigned long long) done, (unsigned long long) total);
                     std::fflush(stdout);
                 };
                 try {
@@ -26976,12 +26976,15 @@ int main(int argc, char** argv) {
                     }
                     strata::core::progress_allow(0);
                     strata::core::SessionWriteOptions opt;
-                    opt.progress = moving;
+                    opt.progress = [&](uint64_t done, uint64_t total) { moving("session", done, total); };
                     opt.phase = blocking;
+                    auto meta_opt = opt;
+                    meta_opt.progress = [&](uint64_t done, uint64_t total) { moving("metadata", done, total); };
                     const uint64_t floor = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
-                    auto result = strata::core::spill_parked_explicit(conversations, spill, *spill_id, floor, opt, opt);
-                    std::string reason = result.error;
-                    for (char& ch : reason) if (ch == '\r' || ch == '\n') ch = ' ';
+                    auto result = strata::core::spill_parked_explicit(conversations, spill, *spill_id, floor, opt, meta_opt);
+                    const std::string reason = result.error.empty() ? "ok" :
+                        result.cleanup_failed ? "rollback_incomplete" :
+                        result.error == "explicit spill: insufficient SSD capacity" ? "capacity" : "transfer_failed";
                     // Counts and bytes remain available after partial success.
                     std::printf("SPILL_DONE %zu %zu %zu %llu %llu %d %d %s\n",
                                 result.candidates, result.transferred, result.remaining,

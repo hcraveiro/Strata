@@ -3485,6 +3485,7 @@ class StrataEngine:
         deadline = time.monotonic() + silence
         last_done, total = -1, None
         completed_files = []
+        file_kind = None
         def count(value):
             if not value.isascii() or not value.isdigit() or len(value) > 20:
                 raise ValueError("invalid spill count")
@@ -3504,15 +3505,19 @@ class StrataEngine:
                 raise self._engine_died()
             f = line.split()
             try:
-                if f and f[0] == "SESSION" and len(f) == 3:
-                    done, size = count(f[1]), count(f[2])
+                if f and f[0] == "SPILL_FILE" and len(f) == 4:
+                    kind = f[1]
+                    done, size = count(f[2]), count(f[3])
                     if not size or done > size:
                         raise ValueError("invalid progress")
                     if done == 0:
                         if total is not None and last_done != total:
                             raise ValueError("incomplete previous file")
-                        total = size
-                    elif total != size or done <= last_done or done - last_done > 16 * 1024**2:
+                        expected_kind = "session" if len(completed_files) % 2 == 0 else "metadata"
+                        if kind != expected_kind:
+                            raise ValueError("unexpected file kind")
+                        total, file_kind = size, kind
+                    elif kind != file_kind or total != size or done <= last_done or done - last_done > 16 * 1024**2:
                         raise ValueError("invalid progress sequence")
                     last_done = done
                     if done == total:
@@ -3536,14 +3541,15 @@ class StrataEngine:
                     published = transferred + release
                     if (published > candidates or cleanup > 1 or release > 1 or
                             (not transferred and removed) or
-                            len(completed_files) < 2 * published or
+                            len(completed_files) < 2 * published or len(completed_files) > 2 * published + 2 or
                             written != sum(completed_files[:2 * published:2]) or
                             (raw_reason == "ok" and (cleanup or release or transferred != candidates or
                              len(completed_files) != 2 * published or (total is not None and last_done != total))) or
                             (transferred and (not removed or not written))):
                         raise ValueError("inconsistent spill result")
                     reason = ("ok" if raw_reason == "ok" else "insufficient SSD capacity"
-                              if raw_reason == "explicit spill: insufficient SSD capacity" else "transfer failed")
+                              if raw_reason == "capacity" else "rollback incomplete"
+                              if raw_reason == "rollback_incomplete" else "transfer failed")
                     return {"status": "ok" if reason == "ok" else "partial" if transferred else "failed",
                             "candidates": candidates, "transferred": transferred, "remaining": remaining,
                             "logical_bytes_removed": removed, "session_bytes_written": written,
@@ -9833,9 +9839,12 @@ def make_handler(svc: Service):
                     if not self._own_page("parked conversations can be spilled"):
                         return
                     operation_id = req.get("operation_id")
-                    if (set(req) != {"operation_id"} or not isinstance(operation_id, str)
+                    if (set(req) != {"operation_id", "server_instance"} or not isinstance(operation_id, str)
                             or not re.fullmatch(r"[0-9a-f]{32}", operation_id) or urlsplit(self.path).query):
-                        raise ValueError("explicit spill requires a client-generated 32-digit lowercase hexadecimal operation_id")
+                        raise ValueError("explicit spill requires operation_id and server_instance")
+                    if req["server_instance"] != svc.explicit_spill_epoch:
+                        self._json(409, {"error": {"message": "server instance changed; previous outcome unknown"}})
+                        return
                     code, body = svc.spill_parked(operation_id, self.key_id)
                     self._json(code, body)
                     return

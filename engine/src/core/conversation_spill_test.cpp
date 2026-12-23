@@ -255,6 +255,79 @@ int main() {
         fs::remove_all(path, ec);
     }
 
+    {
+        const auto root = fs::temp_directory_path() /
+            ("strata-spill-rollback-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{301, 311};
+        std::string error;
+        for (bool metadata_failure : {false, true}) {
+            const auto path = root / (metadata_failure ? "metadata" : "session");
+            SavedConversation image;
+            image.live.ids = {301, 302};
+            image.live.gdn.assign(4096, 42);
+            {
+                ConversationSpill s;
+                check(s.open(path, 8 * GiB, error, nullptr, &id), "rollback: open");
+                uint64_t serial = 0;
+                bool cleanup = false;
+                check(s.put_explicit(image, id, 0, error, serial, cleanup), "rollback: old pair");
+                const auto old = serial;
+                SessionWriteOptions fault;
+                fault.fault = [](const char* step) {
+                    return (std::string(step) == "dir_flush" || std::string(step) == "rollback_remove") ? EIO : 0;
+                };
+                check(!s.put_explicit(image, id, 0, error, serial, cleanup,
+                                     metadata_failure ? SessionWriteOptions{} : fault,
+                                     metadata_failure ? fault : SessionWriteOptions{}) &&
+                      cleanup && !serial && s.find(old) && s.size() == 1 && s.budget().reserved == 0,
+                      "rollback: incomplete cleanup reported, old pair preserved");
+                check(!s.put_explicit(image, id, 0, error, serial, cleanup) &&
+                      !s.put(image, id, error, &serial), "rollback: both write paths blocked");
+                check(image.live.gdn == std::vector<uint8_t>(4096, 42), "rollback: caller RAM unchanged");
+            }
+            {
+                ConversationSpill s;
+                size_t adopted = 0;
+                check(s.open(path, 8 * GiB, error, nullptr, &id, &adopted) &&
+                      adopted == (metadata_failure ? 2 : 1), "rollback: restart adopts complete pairs only");
+                SavedConversation back;
+                check(s.take_serial(1, id, {}, back, error) && back.live.gdn == image.live.gdn,
+                      "rollback: previous snapshot recoverable");
+            }
+        }
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+    {
+        const auto root = fs::temp_directory_path() /
+            ("strata-spill-malformed-index-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{401, 411};
+        std::string error;
+        {
+            ConversationSpill s;
+            check(s.open(root, 8 * GiB, error, nullptr, &id), "index: open");
+            SavedConversation image;
+            image.live.ids = {401, 402};
+            image.live.gdn.assign(4096, 42);
+            uint64_t serial = 0;
+            bool cleanup = false;
+            for (int i = 0; i < 3; ++i)
+                check(s.put_explicit(image, id, 0, error, serial, cleanup), "index: publish fixture");
+            auto dir = s.dir();
+            { std::ofstream f(dir / "conv-2.meta", std::ios::binary | std::ios::app); f << "extra"; }
+            { std::fstream f(dir / "conv-3.meta", std::ios::binary | std::ios::in | std::ios::out);
+              f.seekp(29); const uint64_t bad = UINT64_MAX; f.write(reinterpret_cast<const char*>(&bad), sizeof bad); }
+        }
+        {
+            ConversationSpill s;
+            size_t adopted = 0;
+            check(s.open(root, 8 * GiB, error, nullptr, &id, &adopted) && adopted == 1 && s.find(1),
+                  "index: reject trailing bytes and overflowing count, retain valid pair");
+        }
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+
     // the names a clean may touch
     check(spill_detail::is_namespace_name("123-0123456789abcdef"), "pid-16 hex");
     for (const char* n : {"123-0123456789ABCDEF", "123-0123456789abcde", "-0123456789abcdef", "12a-0123456789abcdef",

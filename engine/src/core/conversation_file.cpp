@@ -856,6 +856,17 @@ bool session_metadata_write(const std::string& path, const std::string& data,
         return ok;
     };
     try {
+        if (opt.min_free_bytes) {
+            uint64_t avail = 0;
+            if (!free_space(path, avail)) { error = "metadata free space unavailable"; return finish(false); }
+            const uint64_t size = data.size();
+            if (size > UINT64_MAX - 4095 || avail < size + 4095 ||
+                avail - size - 4095 < opt.min_free_bytes) {
+                st.error = SessionError::storage;
+                error = "metadata free space insufficient";
+                return finish(false);
+            }
+        }
         Publisher pub;
         if (!pub.open(path, error)) return finish(false);
         RawFile raw;

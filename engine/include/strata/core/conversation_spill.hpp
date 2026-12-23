@@ -22,6 +22,7 @@
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -395,7 +396,7 @@ public:
         std::filesystem::path f;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
+            if (!enabled_locked() || explicit_blocked_) { error = "the SSD tier is off or requires recovery"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             if (next_serial_ == 0 || next_serial_ == UINT64_MAX) {
                 error = "SSD serial exhausted";
@@ -487,16 +488,16 @@ public:
         std::filesystem::path f, m;
         bool reserved = false;
         auto rollback = [&]() {
-            std::error_code ec;
-            if (ms.published) {
-                std::filesystem::remove(m, ec);
-                cleanup_failed |= bool(ec);
-            }
-            if (ps.published) {
-                ec.clear();
-                std::filesystem::remove(f, ec);
-                cleanup_failed |= bool(ec);
-            }
+            // Remove the index first. If that fails, retain the session too:
+            // a complete pair may still be recoverable after a restart.
+            auto remove_owned = [&](const std::filesystem::path& path, const SessionWriteOptions& opt) {
+                std::error_code ec;
+                if (opt.fault && opt.fault("rollback_remove")) return false;
+                std::filesystem::remove(path, ec);
+                return !ec && destination_absent(path);
+            };
+            if (ms.published && !remove_owned(m, meta_options)) cleanup_failed = true;
+            if (ps.published && !cleanup_failed && !remove_owned(f, options)) cleanup_failed = true;
             if (reserved) { budget_.finish(need, 0); reserved = false; }
             ps.published = ms.published = false;
             if (cleanup_failed) explicit_blocked_ = true;
@@ -556,6 +557,7 @@ public:
             opt.durable = true;
             opt.min_free_bytes = std::max(opt.min_free_bytes, floor + uint64_t(meta.size()) + padding);
             auto mo = meta_options;
+            mo.min_free_bytes = std::max(mo.min_free_bytes, floor + uint64_t(4096));
             const auto committed_serial = e.serial;
             budget_.reserved += need;
             reserved = true;
@@ -565,7 +567,9 @@ public:
                 !session_metadata_write(m.string(), meta, error, mo, &ms) ||
                 !ms.published || ms.dir_flush_unsupported) {
                 rollback();
-                if (error.empty()) error = "explicit spill: durable publication not confirmed";
+                if (cleanup_failed) error = "explicit spill: rollback incomplete";
+                else if (ps.error == SessionError::storage || ms.error == SessionError::storage) error = "explicit spill: insufficient SSD capacity";
+                else if (error.empty()) error = "explicit spill: durable publication not confirmed";
                 return false;
             }
             e.used = ++tick_;
@@ -575,7 +579,7 @@ public:
             return true;
         } catch (...) {
             rollback();
-            error = "explicit spill: publication exception";
+            error = cleanup_failed ? "explicit spill: rollback incomplete" : "explicit spill: publication exception";
             return false;
         }
     }
@@ -727,8 +731,14 @@ private:
         const std::string n = p.stem().string();
         if (n.size() < 6 || n.compare(0, 5, "conv-") != 0) return false;
         out = 0;
-        for (size_t i = 5; i < n.size(); ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
-        return true;
+        if (n[5] == '0') return false;
+        for (size_t i = 5; i < n.size(); ++i) {
+            if (n[i] < '0' || n[i] > '9') return false;
+            const auto digit = uint64_t(n[i] - '0');
+            if (out > (UINT64_MAX - digit) / 10) return false;
+            out = out * 10 + digit;
+        }
+        return out != UINT64_MAX;
     }
     /// a peer folder's serials live above ours: folder k's serial s is `((k + 1) << 32) | s`
     static uint64_t peer_prefix(size_t k) { return (uint64_t)(k + 1) << 32; }
@@ -842,6 +852,8 @@ private:
     }
     // The index file beside a persistent entry (`conv-N.meta`): what matching needs, so a restart adopts the entry without reading
     // its session file.  Written after the session file is complete, by a temporary name and a rename.
+    // SPM1/SPM2 use fixed-width integers on little-endian builds. Keep the existing bytes compatible.
+    static_assert(std::endian::native == std::endian::little, "SPM1/SPM2 require little endian");
     template <class T> static void put_pod(std::string& b, const T& v) { b.append((const char*) &v, sizeof v); }
     static void put_ckpt(std::string& b, const ConversationCheckpoint& c) {
         put_pod(b, (uint64_t) c.ids.size());
@@ -887,16 +899,17 @@ private:
     }
     struct Rd {
         const std::string& b; size_t at = 0; bool bad = false;
-        template <class T> T pod() { T v{}; if (bad || at + sizeof v > b.size()) { bad = true; return v; } std::memcpy(&v, b.data() + at, sizeof v); at += sizeof v; return v; }
+        size_t remaining() const { return at <= b.size() ? b.size() - at : 0; }
+        template <class T> T pod() { T v{}; if (bad || sizeof v > remaining()) { bad = true; return v; } std::memcpy(&v, b.data() + at, sizeof v); at += sizeof v; return v; }
     };
     static bool get_ckpt(Rd& r, ConversationCheckpoint& c, uint64_t file_bytes) {
         const uint64_t n = r.pod<uint64_t>();
-        if (r.bad || n > file_bytes || r.at + n * sizeof(int32_t) > r.b.size()) return false;
+        if (r.bad || n > file_bytes || n > r.remaining() / sizeof(int32_t)) return false;
         c.ids.resize((size_t) n);
         std::memcpy(c.ids.data(), r.b.data() + r.at, (size_t) n * sizeof(int32_t));
         r.at += (size_t) n * sizeof(int32_t);
         const uint64_t m = r.pod<uint64_t>();
-        if (r.bad || m > r.b.size()) return false;
+        if (r.bad || m > r.remaining() / 16) return false;
         for (uint64_t i = 0; i < m; ++i) { ConversationImageKey k; k.start = r.pod<int64_t>(); k.hash = r.pod<uint64_t>(); c.imgs.push_back(k); }
         return !r.bad;
     }
@@ -913,8 +926,11 @@ private:
         std::error_code ec;
         std::vector<fs::path> all;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
+        if (ec && !peer) explicit_blocked_ = true;
         std::vector<uint64_t> seen;
         for (const auto& p : all) {
+            uint64_t observed = 0;
+            if (!peer && serial_of(p, observed) && observed >= next_serial_) next_serial_ = observed + 1;
             if (p.extension() != ".meta") continue;
             uint64_t serial = 0;
             std::error_code e2;
@@ -927,7 +943,8 @@ private:
                     char buf[65536];
                     size_t n;
                     while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) { b.append(buf, n); if (b.size() > (size_t(1) << 28)) break; }
-                    std::fclose(fp);
+                    if (std::ferror(fp) || b.size() > (size_t(1) << 28)) good = false;
+                    if (std::fclose(fp) != 0) good = false;
                 } else good = false;
                 Rd r{b};
 #ifdef STRATA_WITH_LOOP
@@ -939,21 +956,27 @@ private:
                 if (good) {
                     r.at = 4;
                     const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
-                    f.e.cvec = r.pod<uint8_t>() != 0;
+                    const auto steering = r.pod<uint8_t>();
+                    f.e.cvec = steering != 0;
 #ifdef STRATA_WITH_LOOP
                     f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
 #endif
                     f.e.bytes = r.pod<uint64_t>();
-                    good = !r.bad && model == id.model && config == id.config && fs::file_size(sess, e2) == f.e.bytes && !e2 &&
+                    good = !r.bad && steering <= 1 && model == id.model && config == id.config && fs::file_size(sess, e2) == f.e.bytes && !e2 &&
                            get_ckpt(r, f.e.live, f.e.bytes);
                     const uint64_t nc = good ? r.pod<uint64_t>() : 0;
+                    good = good && !r.bad && nc <= r.remaining() / 16;
                     for (uint64_t i = 0; good && i < nc; ++i) { ConversationCheckpoint c; good = get_ckpt(r, c, f.e.bytes); if (good) f.e.checkpoints.push_back(std::move(c)); }
-                    good = good && !r.bad;
+                    good = good && !r.bad && r.remaining() == 0;
                 }
                 if (good) { f.e.serial = serial; f.e.file = sess; f.t = fs::last_write_time(p, e2); good = !e2; }
             }
             if (good) { seen.push_back(serial); found.push_back(std::move(f)); }
-            else if (!peer) { fs::remove(p, e2); fs::remove(sess, e2); }
+            else if (!peer) {
+                fs::remove(p, e2);
+                if (e2) explicit_blocked_ = true;
+                else { fs::remove(sess, e2); if (e2) explicit_blocked_ = true; }
+            }
         }
         if (!peer) {
             for (const auto& p : all) {   // whatever is not an adopted entry's file (a .session without index, a leftover temporary)
@@ -961,7 +984,7 @@ private:
                 uint64_t serial = 0;
                 const bool listed = (p.extension() == ".meta" || p.extension() == ".session") && serial_of(p, serial) &&
                                     std::find(seen.begin(), seen.end(), serial) != seen.end();
-                if (!listed) { std::error_code e2; fs::remove_all(p, e2); }
+                if (!listed && !explicit_blocked_) { std::error_code e2; fs::remove_all(p, e2); if (e2) explicit_blocked_ = true; }
             }
         }
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
