@@ -275,7 +275,7 @@ class TheMove(Fixture):
         self.assertTrue(res["moved"], res)
         out = self.read()
         mp = F.main_paths(self.folder, "Compact")
-        self.assertEqual(out["vision"], {"exe": str(self.reader), "mmproj": str(mp["mmproj"]), "model": str(mp["gguf"]), "gpu": False, "max_tokens": setup.VISION["cpu"]["max_tokens"]})
+        self.assertEqual(out["vision"], {"exe": str(self.reader), "mmproj": str(mp["mmproj"]), "model": str(mp["gguf"]), "gpu": False, "max_tokens": 1024})
         self.assertEqual(out["vision"]["max_tokens"], 1024)
         self.assertIn("--vision", out["args"], "the engine's own bare --vision flag")
         self.assertEqual(self.prepared[0]["vision"], self.vision, "the picture file the config named is the one converted")
