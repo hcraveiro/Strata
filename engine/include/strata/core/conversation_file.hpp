@@ -155,6 +155,7 @@ struct SessionWriteOptions {
     // the free-space PREFLIGHT: refused when the disk has less than the new file plus this many bytes free before the
     // write starts.  Not a reservation: other writers can take the space afterwards.
     uint64_t min_free_bytes = 0;
+    bool no_replace = false;        // publish only to a previously absent name
     bool durable = true;            // flush the file before the rename and (POSIX) the folder after it
     SessionProgress progress;
     // "flush" (the file's flush, `bytes` = the file) and "publish" (rename and folder flush), before each starts
@@ -162,6 +163,12 @@ struct SessionWriteOptions {
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
 };
+
+// Publish an opaque metadata buffer with the same exclusive temporary-file and
+// durability rules as a session. Never replaces an existing destination.
+bool session_metadata_write(const std::string& path, const std::string& data,
+                            std::string& error, const SessionWriteOptions& options = {},
+                            SessionStatus* status = nullptr);
 
 // Exact serialized session size, without opening files or copying payloads.
 bool session_file_size(const SavedConversation& image, uint64_t& bytes);

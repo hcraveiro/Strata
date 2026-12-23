@@ -571,6 +571,41 @@ int main() {
         check(!session_file_read(good.string(), id, back, n, error, l, &st) && st.error == SessionError::memory,
               "status: the RAM preflight is 'memory'");
     }
+    {
+        const fs::path p = dir / "explicit-new.bin";
+        const std::vector<char> old(10, 'q');
+        uint64_t measured = 0;
+        check(session_file_size(original, measured) && measured == image.size(),
+              "explicit: exact serialized size matches existing file");
+        SessionWriteOptions opt;
+        opt.no_replace = true;
+        SessionStatus st;
+        spit(p, old);
+        check(!session_file_write(p.string(), original, id, written, error, opt, &st) &&
+              !st.published && slurp(p) == old && no_temp(dir),
+              "explicit: existing destination remains intact");
+        fs::remove(p);
+        check(session_file_write(p.string(), original, id, written, error, opt, &st) &&
+              st.published && slurp(p) == image && no_temp(dir),
+              "explicit: new session published without replacement");
+        fs::remove(p);
+        const std::string meta = "SPM1-test-metadata";
+        check(session_metadata_write(p.string(), meta, error, {}, &st) &&
+              st.published && slurp(p) == std::vector<char>(meta.begin(), meta.end()),
+              "explicit: metadata published with matching bytes");
+        check(!session_metadata_write(p.string(), "replacement", error, {}, &st) &&
+              !st.published && slurp(p) == std::vector<char>(meta.begin(), meta.end()),
+              "explicit: metadata collision preserves existing bytes");
+        for (const char* step : {"write", "file_flush", "rename", "dir_flush"}) {
+            fs::remove(p);
+            SessionWriteOptions fault;
+            fault.fault = [step](const char* at) { return std::string(at) == step ? EIO : 0; };
+            check(!session_metadata_write(p.string(), meta, error, fault, &st) &&
+                  st.published == (std::string(step) == "dir_flush") && no_temp(dir),
+                  "explicit: metadata fault reports publication boundary");
+        }
+        fs::remove(p);
+    }
     // R3/R5: injected failures at each write step - kind, publication and the old file
     {
         const fs::path p = dir / "fault.bin";

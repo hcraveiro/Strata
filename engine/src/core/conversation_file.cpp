@@ -297,9 +297,9 @@ public:
         error = f.error();
         return false;
     }
-    bool publish(std::string& error, bool, SessionStatus& st, const std::function<int(const char*)>* fault) {
+    bool publish(std::string& error, bool, SessionStatus& st, const std::function<int(const char*)>* fault, bool no_replace = false) {
         if (const int e = injected(fault, "rename")) { error = std::strerror(e); st.error = errno_kind(e); return false; }
-        if (MoveFileExW(temp_.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (MoveFileExW(temp_.c_str(), final_.c_str(), (no_replace ? 0 : MOVEFILE_REPLACE_EXISTING) | MOVEFILE_WRITE_THROUGH)) {
             own_ = false;
             st.published = true;
             // Windows has no folder flush; a test can still make this step fail after the move
@@ -484,16 +484,25 @@ public:
         error = f.error();
         return false;
     }
-    bool publish(std::string& error, bool durable, SessionStatus& st, const std::function<int(const char*)>* fault) {
+    bool publish(std::string& error, bool durable, SessionStatus& st, const std::function<int(const char*)>* fault, bool no_replace = false) {
         int e = injected(fault, "rename");
-        if (e || ::renameat(dirfd_, temp_.c_str(), dirfd_, leaf_.c_str()) != 0) {
+        // linkat is an atomic no-clobber publication in the opened directory.
+        // Remove the temporary name before reporting success: the reader requires one link.
+        if (e || (no_replace ? ::linkat(dirfd_, temp_.c_str(), dirfd_, leaf_.c_str(), 0)
+                             : ::renameat(dirfd_, temp_.c_str(), dirfd_, leaf_.c_str())) != 0) {
             if (!e) e = errno;
             error = std::strerror(e);
             st.error = errno_kind(e);
             return false;
         }
+        st.published = true;
+        if (no_replace && ::unlinkat(dirfd_, temp_.c_str(), 0) != 0) {
+            e = errno;
+            error = std::strerror(e);
+            st.error = errno_kind(e);
+            return false;  // destructor retries removal of our temporary name
+        }
         own_ = false;
-        st.published = true;   // the new file is at its name now: a failure below cannot bring the old one back
         if (!durable) return true;
         e = injected(fault, "dir_flush");
         if (!e && ::fsync(dirfd_) != 0) e = errno;
@@ -836,6 +845,40 @@ void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
 }
 } // namespace
 
+bool session_metadata_write(const std::string& path, const std::string& data,
+                            std::string& error, const SessionWriteOptions& opt, SessionStatus* status) {
+    SessionStatus st;
+    st.error = SessionError::io;
+    const auto finish = [&](bool ok) {
+        if (ok) st.error = SessionError::none;
+        if (status) *status = st;
+        return ok;
+    };
+    try {
+        Publisher pub;
+        if (!pub.open(path, error)) return finish(false);
+        RawFile raw;
+        if (!pub.create_temp(raw, error)) { st.error = raw.kind(); return finish(false); }
+        FileSink f(raw);
+        if (!f.ok()) { st.error = SessionError::memory; error = f.error(); return finish(false); }
+        if (opt.progress) f.progress.emplace(opt.progress);
+        f.phase = opt.phase;
+        f.expected = data.size();
+        if (opt.progress) (*f.progress)(0, data.size());
+        const auto* fault = opt.fault ? &opt.fault : nullptr;
+        f.write_fault = injected(fault, "write");
+        f.flush_fault = injected(fault, "file_flush");
+        const bool wrote = f.write(data.data(), data.size());
+        if (!f.finish(true) || !wrote) { st.error = f.kind(); error = f.error(); return finish(false); }
+        if (opt.phase) opt.phase("publish", data.size());
+        return finish(pub.publish(error, true, st, fault, true));
+    } catch (const std::bad_alloc&) {
+        st.error = SessionError::memory;
+        if (status) *status = st;
+        return false;
+    }
+}
+
 bool session_file_size(const SavedConversation& image, uint64_t& bytes) {
     bytes = 0;
     if (has_stage_parts(image) || !image.stage_images.empty()) return false;
@@ -1176,7 +1219,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         st.error = out.read_failed ? SessionError::io : f.kind();
     } else {
         if (opt.phase) opt.phase("publish", total);
-        if (pub.publish(why, opt.durable, st, fault)) {
+        if (pub.publish(why, opt.durable, st, fault, opt.no_replace)) {
             st.error = SessionError::none;
             bytes = (size_t) total;
             return true;
