@@ -121,6 +121,61 @@ int main() {
         fs::remove_all(path, ec);
     }
 
+    {
+        const auto path = fs::temp_directory_path() /
+            ("strata-explicit-transfer-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{81, 91};
+        std::string error;
+        {
+            ConversationSpill s;
+            check(s.open(path, 8 * GiB, error, nullptr, &id), "transfer: persistent tier");
+            ConversationCache ram(1u << 20, 8);
+            size_t evicted = 0;
+            ram.set_evict_sink([&](SavedConversation&&) { ++evicted; });
+            auto park = [&](int32_t token) {
+                SavedConversation image;
+                image.live.ids = {token, token + 1};
+                image.live.gdn.assign(4096, static_cast<uint8_t>(token));
+                check(ram.put(std::move(image)), "transfer: park image");
+                return ram.serial_at(ram.size() - 1);
+            };
+            const auto first = park(10), second = park(20), protected_id = park(30);
+            ram.guard(protected_id);
+            const auto before = ram.bytes();
+            const auto first_bytes = ram.find(first)->bytes();
+            const auto second_bytes = ram.find(second)->bytes();
+            SessionWriteOptions fault;
+            size_t writes = 0;
+            fault.fault = [&](const char* step) {
+                return std::string(step) == "rename" && ++writes == 2 ? EIO : 0;
+            };
+            auto result = spill_parked_explicit(ram, s, id, 0, {}, fault);
+            check(result.candidates == 2 && result.transferred == 1 &&
+                  result.remaining == 2 && !result.error.empty() &&
+                  result.logical_bytes_removed == first_bytes &&
+                  !ram.find(first) && ram.find(second) && ram.find(protected_id) &&
+                  ram.bytes() == before - first_bytes && s.size() == 1 &&
+                  !result.cleanup_failed && !result.release_failed && evicted == 0,
+                  "transfer: partial success keeps failed and protected images in RAM");
+            const auto disk = s.best(std::vector<int32_t>{10, 11, 99}, {}, true);
+            SavedConversation back;
+            check(disk.tokens == 2 && s.take_serial(disk.serial, id, {}, back, error) &&
+                  back.live.gdn == std::vector<uint8_t>(4096, 10),
+                  "transfer: released RAM snapshot is recoverable on SSD");
+            result = spill_parked_explicit(ram, s, id, 0);
+            check(result.transferred == 1 && result.logical_bytes_removed == second_bytes &&
+                  result.remaining == 1 && ram.find(protected_id) && s.size() == 2 &&
+                  result.error.empty() && evicted == 0 && ram.evictions() == 0,
+                  "transfer: retry releases only remaining eligible snapshot");
+            result = spill_parked_explicit(ram, s, id, 0);
+            check(result.candidates == 0 && result.transferred == 0 &&
+                  result.remaining == 1 && result.error.empty() && s.size() == 2,
+                  "transfer: no eligible images is idempotent");
+        }
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+
     // the names a clean may touch
     check(spill_detail::is_namespace_name("123-0123456789abcdef"), "pid-16 hex");
     for (const char* n : {"123-0123456789ABCDEF", "123-0123456789abcde", "-0123456789abcdef", "12a-0123456789abcdef",

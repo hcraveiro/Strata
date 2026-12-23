@@ -998,6 +998,54 @@ private:
     bool explicit_blocked_ = false;
 };
 
+// Caller must exclusively own the engine and RAM cache throughout, with the
+// background writer quiescent (including its done queue). The write callbacks
+// must not mutate the cache or re-enter the SSD tier.
+struct ExplicitSpillResult {
+    size_t candidates = 0, transferred = 0, remaining = 0;
+    uint64_t logical_bytes_removed = 0, session_bytes_written = 0;
+    bool cleanup_failed = false, release_failed = false;
+    std::string error;
+};
+
+inline ExplicitSpillResult spill_parked_explicit(
+        ConversationCache& cache, ConversationSpill& spill,
+        const SessionFileIdentity& id, uint64_t floor,
+        const SessionWriteOptions& options = {},
+        const SessionWriteOptions& meta_options = {}) {
+    ExplicitSpillResult result;
+    result.remaining = cache.size();
+    const auto candidates = cache.explicit_spill_candidates();
+    result.candidates = candidates.size();
+    for (const auto serial : candidates) {
+        if (!cache.explicit_spill_eligible(serial)) {
+            result.error = "explicit spill: RAM candidate changed";
+            break;
+        }
+        const auto* image = cache.find(serial);
+        uint64_t payload = 0, disk_serial = 0;
+        if (!session_file_size(*image, payload)) {
+            result.error = "explicit spill: invalid session size";
+            break;
+        }
+        if (!spill.put_explicit(*image, id, floor, result.error, disk_serial,
+                                result.cleanup_failed, options, meta_options)) break;
+        result.session_bytes_written += payload;
+        // Publication succeeded. Do not remove the SSD copy even if RAM
+        // removal is refused: retaining both copies is the safe outcome.
+        const auto removed = cache.release_explicitly_spilled(serial);
+        if (!removed) {
+            result.release_failed = true;
+            result.error = "explicit spill: published but RAM release refused";
+            break;
+        }
+        ++result.transferred;
+        result.logical_bytes_removed += removed;
+        result.remaining = cache.size();
+    }
+    return result;
+}
+
 /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same
 /// steering): for the images the background writer still holds in RAM.  {tokens, live}; tokens 0 = none.
 template <class Token>

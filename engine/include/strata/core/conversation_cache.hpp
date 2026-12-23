@@ -589,6 +589,18 @@ public:
         return result;
     }
 
+    // Called only after durable SSD publication under exclusive engine ownership.
+    // The serial is revalidated; neither the eviction sink nor reuse/pool trimming
+    // is involved. Returns logical snapshot bytes removed, not physical RAM freed.
+    size_t release_explicitly_spilled(uint64_t serial) {
+        if (!explicit_spill_eligible(serial)) return 0;
+        const size_t i = index_of(serial);
+        const size_t n = entries_[i].bytes();
+        erase(i);
+        bytes_ -= n;
+        return n;
+    }
+
     // While a borrowed entry (the donor) is being restored, parking the outgoing conversation must not evict or drop
     // it: guard() it.  When the outgoing image fits only without it, make_room refuses before evicting anything and
     // guard_blocked() says so: the caller then takes the entry as before, so the conversation that was active a
