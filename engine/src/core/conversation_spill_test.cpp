@@ -176,6 +176,54 @@ int main() {
         fs::remove_all(path, ec);
     }
 
+    {
+        const auto path = fs::temp_directory_path() /
+            ("strata-explicit-restore-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{101, 111};
+        std::string error;
+        {
+            ConversationSpill s;
+            check(s.open(path, 8 * GiB, error, nullptr, &id), "restore: open persistent tier");
+            SavedConversation original;
+            original.live.ids = {100, 101};
+            original.live.gdn.assign(4096, 42);
+            uint64_t serial = 0;
+            bool cleanup = false;
+            if (s.put_explicit(original, id, 0, error, serial, cleanup)) {
+                const auto f = s.find(serial)->file;
+                auto hidden = f;
+                hidden += ".unavailable";
+                const auto before = s.bytes();
+                fs::rename(f, hidden);
+                SavedConversation back;
+                back.live.ids = {999};
+                bool ram_short = true;
+                check(!s.take_serial(serial, id, {}, back, error, &ram_short) &&
+                      !ram_short && back.live.ids == std::vector<int32_t>{999} &&
+                      s.find(serial) && s.bytes() == before &&
+                      fs::exists(fs::path(f).replace_extension(".meta")),
+                      "restore: transient open failure preserves index and accounting");
+                fs::rename(hidden, f);
+                SessionReadLimits tight;
+                tight.admit = [](uint64_t, std::string& why) { why = "short"; return false; };
+                check(!s.take_serial(serial, id, tight, back, error, &ram_short) &&
+                      ram_short && s.find(serial) && back.live.ids == std::vector<int32_t>{999},
+                      "restore: RAM refusal preserves same serial and caller output");
+                check(s.take_serial(serial, id, {}, back, error, &ram_short) &&
+                      !ram_short && back.live.ids == original.live.ids &&
+                      back.live.gdn == original.live.gdn && s.find(serial),
+                      "restore: same serial succeeds after transient failures");
+                { std::ofstream corrupt(f, std::ios::binary | std::ios::trunc); corrupt << "invalid"; }
+                check(!s.take_serial(serial, id, {}, back, error) && !s.find(serial),
+                      "restore: invalid file still discarded");
+            } else {
+                check(false, "restore: publish fixture");
+            }
+        }
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+
     // the names a clean may touch
     check(spill_detail::is_namespace_name("123-0123456789abcdef"), "pid-16 hex");
     for (const char* n : {"123-0123456789ABCDEF", "123-0123456789abcde", "-0123456789abcdef", "12a-0123456789abcdef",

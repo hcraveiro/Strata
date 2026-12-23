@@ -28288,9 +28288,9 @@ int main(int argc, char** argv) {
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
                             spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short))
                             from_ssd = true;
-                        else if (!ram_short)
-                            spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
-                        else if (spill.persistent())
+                        else if (!spill.persistent() && !ram_short)
+                            spill.drop_serial(sp.serial);
+                        else if (spill.persistent() && spill.find(sp.serial))
                             why += "; kept on the SSD tier for a later request";
                     } catch (const std::bad_alloc&) {
                         why = "not enough RAM to read it";

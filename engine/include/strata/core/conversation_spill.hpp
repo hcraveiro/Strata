@@ -601,8 +601,9 @@ public:
 
     /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
     /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
-    /// A persistent tier keeps an entry that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation
-    /// failed): the file is intact and reads back once RAM allows.
+    /// An owned persistent tier keeps entries on transient memory, storage or I/O failures.
+    /// Invalid files are still discarded; peer and nonpersistent policies are unchanged.
+    /// `ram_short` reports only memory refusal, not other retryable errors.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error, bool* ram_short = nullptr) {
         if (ram_short) *ram_short = false;
@@ -640,7 +641,7 @@ public:
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok && !short_of_ram) {
+        } else if (!ok && !short_of_ram && (peer || st.error == SessionError::invalid)) {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i != SIZE_MAX) {
