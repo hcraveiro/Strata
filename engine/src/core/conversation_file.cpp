@@ -561,6 +561,7 @@ public:
     // last block padded to the alignment for direct I/O, then the file cut back to its exact size and flushed
     bool finish(bool durable) {
         if (!f_.is_open()) return false;
+        if (used_ && write_fault && !fault_) fail_with(write_fault);
         if (fault_) { f_.close(); return false; }
         const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
         std::memset(buf_.get() + used_, 0, padded - used_);

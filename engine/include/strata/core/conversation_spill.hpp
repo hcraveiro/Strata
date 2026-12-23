@@ -340,6 +340,7 @@ public:
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
+        explicit_blocked_ = false;
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
@@ -445,6 +446,131 @@ public:
         }
         if (serial_out) *serial_out = serial;
         return true;
+    }
+
+    // Explicit publication is synchronous under the tier lock. The caller must
+    // own exclusive engine/cache access and have drained the background writer.
+    // Callbacks must not re-enter this tier. No RAM ownership is transferred here.
+    bool put_explicit(const SavedConversation& image, const SessionFileIdentity& id,
+                      uint64_t floor, std::string& error, uint64_t& serial_out,
+                      bool& cleanup_failed, const SessionWriteOptions& options = {},
+                      const SessionWriteOptions& meta_options = {}) {
+        std::lock_guard<std::mutex> lk(mu_);
+        serial_out = 0;
+        cleanup_failed = false;
+        if (!enabled_locked() || !ns_.persistent() || ns_.readonly() ||
+            !peers_.empty() || budget_.reserved != 0 || explicit_blocked_ ||
+            id.model != peer_id_.model || id.config != peer_id_.config) {
+            error = "explicit spill: persistent exclusive tier unavailable";
+            return false;
+        }
+        // Never reuse a serial, including after a failed attempt.
+        if (next_serial_ == 0 || next_serial_ == UINT64_MAX || tick_ == UINT64_MAX) {
+            error = "explicit spill: identity exhausted";
+            return false;
+        }
+        uint64_t payload = 0, need = 0;
+        SessionStatus ps, ms;
+        std::filesystem::path f, m;
+        bool reserved = false;
+        auto rollback = [&]() {
+            std::error_code ec;
+            if (ms.published) {
+                std::filesystem::remove(m, ec);
+                cleanup_failed |= bool(ec);
+            }
+            if (ps.published) {
+                ec.clear();
+                std::filesystem::remove(f, ec);
+                cleanup_failed |= bool(ec);
+            }
+            if (reserved) { budget_.finish(need, 0); reserved = false; }
+            ps.published = ms.published = false;
+            if (cleanup_failed) explicit_blocked_ = true;
+        };
+        try {
+            if (!session_file_size(image, payload)) {
+                error = "explicit spill: unsupported serialized state";
+                return false;
+            }
+            Entry e;
+            e.serial = next_serial_;
+            e.file = ns_.file_for(e.serial);
+            e.bytes = payload;
+            e.cvec = image.cvec;
+#ifdef STRATA_WITH_LOOP
+            e.loop_key = image.loop_key;
+#endif
+            e.live = stub(image.live);
+            for (const auto& cp : image.checkpoints) e.checkpoints.push_back(stub(cp));
+            const auto meta = meta_bytes(e, id);
+            if (meta.size() > (size_t(1) << 28)) {
+                error = "explicit spill: index too large for adoption";
+                return false;
+            }
+            f = e.file;
+            m = meta_path(f);
+            const auto absent = [](const std::filesystem::path& p) {
+                std::error_code ec;
+                auto st = std::filesystem::symlink_status(p, ec);
+                return st.type() == std::filesystem::file_type::not_found &&
+                    (!ec || ec == std::errc::no_such_file_or_directory);
+            };
+            if (!absent(f) || !absent(m)) {
+                error = "explicit spill: destination collision or inaccessible path";
+                return false;
+            }
+            // Existing budget accounting counts session bytes only. Include the
+            // existing metadata in explicit admission without changing that contract.
+            SpillBudget admission = budget_;
+            std::error_code ec;
+            for (const auto& existing : entries_) {
+                const auto n = std::filesystem::file_size(meta_path(existing.file), ec);
+                if (ec || n > UINT64_MAX - admission.used) {
+                    error = "explicit spill: cannot account for existing index";
+                    return false;
+                }
+                admission.used += n;
+            }
+            const auto avail = std::filesystem::space(ns_.dir(), ec).available;
+            // Direct I/O can temporarily pad each file to its alignment.
+            constexpr uint64_t padding = 8192;
+            if (ec || meta.size() > UINT64_MAX - padding ||
+                !admission.reserve_explicit(payload, uint64_t(meta.size()) + padding, avail, floor)) {
+                error = "explicit spill: insufficient SSD capacity";
+                return false;
+            }
+            need = payload + uint64_t(meta.size()) + padding;
+            // All index allocations before disk publication.
+            entries_.reserve(entries_.size() + 1);
+            static_assert(std::is_nothrow_move_constructible_v<Entry>);
+            auto opt = options;
+            opt.no_replace = true;
+            opt.durable = true;
+            opt.min_free_bytes = std::max(opt.min_free_bytes, floor + uint64_t(meta.size()) + padding);
+            auto mo = meta_options;
+            ++next_serial_;
+            budget_.reserved += need;
+            reserved = true;
+            size_t written = 0;
+            if (!session_file_write(f.string(), image, id, written, error, opt, &ps) ||
+                !ps.published || ps.dir_flush_unsupported || written != payload ||
+                !session_metadata_write(m.string(), meta, error, mo, &ms) ||
+                !ms.published || ms.dir_flush_unsupported) {
+                rollback();
+                if (error.empty()) error = "explicit spill: durable publication not confirmed";
+                return false;
+            }
+            e.used = ++tick_;
+            entries_.push_back(std::move(e));
+            budget_.finish(need, payload);
+            serial_out = next_serial_ - 1;
+            return true;
+        } catch (...) {
+            rollback();
+            error = "explicit spill: publication exception";
+            return false;
+        }
     }
 
     /// The entry and the prefix it gives `prompt`, by the RAM cache's rule (ConversationCache::best): its live state or a
@@ -709,7 +835,7 @@ private:
         put_pod(b, (uint64_t) c.imgs.size());
         for (const auto& k : c.imgs) { put_pod(b, k.start); put_pod(b, k.hash); }
     }
-    static bool meta_write(const std::filesystem::path& f, const Entry& e, const SessionFileIdentity& id) {
+    static std::string meta_bytes(const Entry& e, const SessionFileIdentity& id) {
 #ifdef STRATA_WITH_LOOP
         std::string b = e.loop_key != 0 ? "SPM2" : "SPM1";
 #else
@@ -726,6 +852,10 @@ private:
         put_ckpt(b, e.live);
         put_pod(b, (uint64_t) e.checkpoints.size());
         for (const auto& c : e.checkpoints) put_ckpt(b, c);
+        return b;
+    }
+    static bool meta_write(const std::filesystem::path& f, const Entry& e, const SessionFileIdentity& id) {
+        const auto b = meta_bytes(e, id);
         const std::filesystem::path m = meta_path(f);
         std::filesystem::path t = m;
         t += ".tmp";
@@ -865,6 +995,7 @@ private:
     SpillBudget budget_;
     std::vector<Entry> entries_;
     uint64_t next_serial_ = 1, tick_ = 0;
+    bool explicit_blocked_ = false;
 };
 
 /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same

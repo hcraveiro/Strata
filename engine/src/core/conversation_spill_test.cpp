@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
@@ -66,6 +67,58 @@ int main() {
         SpillBudget corrupt{UINT64_MAX, UINT64_MAX, 1};
         check(!corrupt.reserve_explicit(1, 0, UINT64_MAX, 0) && corrupt.reserved == 1,
               "explicit: inconsistent accounting fails closed");
+    }
+
+    {
+        const auto path = fs::temp_directory_path() /
+            ("strata-explicit-spill-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{61, 71};
+        std::string error;
+        uint64_t serial = 0;
+        bool cleanup = false;
+        SavedConversation first, second;
+        first.live.ids = {1, 2};
+        first.live.gdn.assign(4096, 7);
+        second.live.ids = {1, 2, 3};
+        second.live.gdn.assign(4096, 8);
+        {
+            ConversationSpill s;
+            check(s.open(path, 8 * GiB, error, nullptr, &id), "explicit: open persistent tier");
+            check(s.put_explicit(first, id, 0, error, serial, cleanup) && serial != 0 && !cleanup,
+                  "explicit: first durable publication");
+            const auto old = serial;
+            const auto before = s.bytes();
+            check(!s.put_explicit(second, id, UINT64_MAX, error, serial, cleanup) &&
+                  !serial && s.find(old) && s.bytes() == before && s.budget().reserved == 0,
+                  "explicit: capacity refusal keeps existing entry");
+            for (const char* step : {"write", "file_flush", "rename", "dir_flush"}) {
+                SessionWriteOptions fault;
+                fault.fault = [step](const char* at) { return std::string(at) == step ? EIO : 0; };
+                check(!s.put_explicit(second, id, 0, error, serial, cleanup, {}, fault) &&
+                      !serial && !cleanup && s.size() == 1 && s.find(old) &&
+                      s.bytes() == before && s.budget().reserved == 0,
+                      "explicit: metadata fault rolls back only new publication");
+            }
+            check(s.put_explicit(second, id, 0, error, serial, cleanup) &&
+                  serial != old && s.size() == 2 && s.find(old),
+                  "explicit: grown conversation does not supersede existing SSD entry");
+            check(first.live.gdn == std::vector<uint8_t>(4096, 7) &&
+                  second.live.gdn == std::vector<uint8_t>(4096, 8),
+                  "explicit: publication never moves caller payload");
+        }
+        {
+            ConversationSpill s;
+            size_t adopted = 0;
+            check(s.open(path, 8 * GiB, error, nullptr, &id, &adopted) && adopted == 2,
+                  "explicit: both snapshots adopted on restart");
+            auto m = s.best(std::vector<int32_t>{1, 2, 3, 4}, {}, true);
+            SavedConversation back;
+            check(m.tokens == 3 && s.take_serial(m.serial, id, {}, back, error) &&
+                  back.live.gdn == second.live.gdn,
+                  "explicit: adopted snapshot restores matching bytes");
+        }
+        std::error_code ec;
+        fs::remove_all(path, ec);
     }
 
     // the names a clean may touch
