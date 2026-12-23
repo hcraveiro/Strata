@@ -79,6 +79,20 @@ struct SpillBudget {
         reserved += n;
         return true;
     }
+    // Explicit spill admission: no eviction, no overflow, no state change on refusal.
+    // The caller supplies measured serialized and metadata sizes, and available
+    // disk bytes. Disk availability is a preflight, not an OS reservation.
+    bool reserve_explicit(uint64_t payload, uint64_t metadata,
+                          uint64_t available, uint64_t floor) {
+        if (!payload || payload > UINT64_MAX - metadata) return false;
+        const uint64_t need = payload + metadata;
+        if (used > cap || reserved > cap - used || need > cap - used - reserved)
+            return false;
+        if (available < floor || reserved > available - floor ||
+            need > available - floor - reserved) return false;
+        reserved += need;
+        return true;
+    }
     /// A write ended: its reservation goes; `written` bytes stay (0 when it failed).  A file larger than its reservation is
     /// the caller's to remove when used would pass the cap (fits_after).
     void finish(uint64_t reserved_n, uint64_t written) {

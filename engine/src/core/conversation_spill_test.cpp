@@ -45,6 +45,29 @@ int main() {
     check(!b.over() && b.used == 5 * GiB, "a dropped entry gives its bytes back");
     check(!SpillBudget{0, 0, 0}.reserve(1), "no budget: nothing");
 
+    {
+        SpillBudget explicit_budget{1000, 400, 100};
+        check(!explicit_budget.reserve_explicit(451, 50, 2000, 100),
+              "explicit: logical budget refusal");
+        check(!explicit_budget.reserve_explicit(300, 50, 549, 100),
+              "explicit: physical floor includes outstanding reservations");
+        check(!explicit_budget.reserve_explicit(UINT64_MAX, 1, UINT64_MAX, 0),
+              "explicit: size overflow refused");
+        check(!explicit_budget.reserve_explicit(0, 10, 1000, 0),
+              "explicit: empty payload refused");
+        check(explicit_budget.used == 400 && explicit_budget.reserved == 100,
+              "explicit: refusal changes no accounting");
+        check(explicit_budget.reserve_explicit(450, 50, 700, 100) &&
+              explicit_budget.reserved == 600 && explicit_budget.used == 400,
+              "explicit: exact logical and physical boundary fits");
+        explicit_budget.finish(500, 0);
+        check(explicit_budget.used == 400 && explicit_budget.reserved == 100,
+              "explicit: failed write releases its own reservation");
+        SpillBudget corrupt{UINT64_MAX, UINT64_MAX, 1};
+        check(!corrupt.reserve_explicit(1, 0, UINT64_MAX, 0) && corrupt.reserved == 1,
+              "explicit: inconsistent accounting fails closed");
+    }
+
     // the names a clean may touch
     check(spill_detail::is_namespace_name("123-0123456789abcdef"), "pid-16 hex");
     for (const char* n : {"123-0123456789ABCDEF", "123-0123456789abcde", "-0123456789abcdef", "12a-0123456789abcdef",

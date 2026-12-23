@@ -836,6 +836,17 @@ void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
 }
 } // namespace
 
+bool session_file_size(const SavedConversation& image, uint64_t& bytes) {
+    bytes = 0;
+    if (has_stage_parts(image) || !image.stage_images.empty()) return false;
+    Out sizing;
+    put_payload(sizing, image);
+    if (sizing.overflow || !sizing.ok || sizing.n > UINT64_MAX - kHeader - kTrailer ||
+        sizing.n + kHeader + kTrailer > (uint64_t) std::numeric_limits<size_t>::max()) return false;
+    bytes = kHeader + sizing.n + kTrailer;
+    return true;
+}
+
 SessionHasher::SessionHasher(uint64_t seed)
     : lane_{seed + P1 + P2, seed + P2, seed, seed - P1}, pending_{} {}
 

@@ -163,6 +163,9 @@ struct SessionWriteOptions {
     std::function<int(const char* step)> fault;
 };
 
+// Exact serialized session size, without opening files or copying payloads.
+bool session_file_size(const SavedConversation& image, uint64_t& bytes);
+
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
 // mode 0600 on POSIX), flushes it, renames it over `path` and, on POSIX, flushes the folder (Windows has no folder
 // flush: the rename is MoveFileExW with MOVEFILE_WRITE_THROUGH).  A failure BEFORE the rename keeps an existing file
