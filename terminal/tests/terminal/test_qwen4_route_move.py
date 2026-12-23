@@ -269,6 +269,17 @@ class TheMove(Fixture):
         self.assertIn("--vision", out["args"], "the engine's own bare --vision flag")
         self.assertEqual(self.prepared[0]["vision"], self.vision, "the picture file the config named is the one converted")
 
+    def test_pictures_use_the_cpu_reader_on_a_12_gib_card_and_keep_the_1024_budget(self):
+        with declares(*TIER_ENGINE), self.fake_prepare():
+            res = self.move(vram_gib=12.0)
+        self.assertTrue(res["moved"], res)
+        out = self.read()
+        mp = F.main_paths(self.folder, "Compact")
+        self.assertEqual(out["vision"], {"exe": str(self.reader), "mmproj": str(mp["mmproj"]), "model": str(mp["gguf"]), "gpu": False, "max_tokens": setup.VISION["cpu"]["max_tokens"]})
+        self.assertEqual(out["vision"]["max_tokens"], 1024)
+        self.assertIn("--vision", out["args"], "the engine's own bare --vision flag")
+        self.assertEqual(self.prepared[0]["vision"], self.vision, "the picture file the config named is the one converted")
+
     def test_a_picture_budget_the_config_kept_is_kept(self):
         self.write(self.config(vision={"exe": "old", "mmproj": "old", "model": "old", "gpu": True, "max_tokens": 1536}))
         with declares(*TIER_ENGINE), self.fake_prepare():
