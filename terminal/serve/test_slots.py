@@ -141,20 +141,22 @@ class Slots(unittest.TestCase):
         self.engine.can_spill_parked = True
         self.addCleanup(setattr, self.engine, "can_spill_parked", False)
         path = "/v1/conversation-cache/spill"
+        body = {"operation_id": "a" * 32}
+        self.svc.explicit_spill_operations.clear()
         headers = {"Content-Type": "application/json", "Authorization": "Bearer spill-test-key"}
         self.assertEqual(self.post(path, {})[0], 401)
         self.assertEqual(self.post(path, {"path": "x"}, headers)[0], 400)
-        self.assertEqual(self.post(path, {}, {**headers, "Origin": "http://evil.example.com"})[0], 403)
+        self.assertEqual(self.post(path, body, {**headers, "Origin": "http://evil.example.com"})[0], 403)
         self.assertEqual(self.engine.proc.sent, [])
         self.svc.fifo.acquire()
         try:
-            self.assertEqual(self.post(path, {}, headers)[0], 409)
+            self.assertEqual(self.post(path, body, headers)[0], 409)
         finally:
             self.svc.fifo.release()
         self.engine.script = ["SWAIT spill_join 60\n", "SESSION 0 100\n",
                               "SESSION 100 100\n", "SESSION 0 20\n",
                               "SESSION 20 20\n", "SPILL_DONE 2 1 1 80 100 0 0 capacity\n"]
-        status, body = self.post(path, {}, headers)
+        status, body = self.post(path, body, headers)
         self.assertEqual(status, 200, body)
         self.assertEqual(body["status"], "partial")
         self.assertEqual(body["logical_bytes_removed"], 80)
@@ -162,6 +164,47 @@ class Slots(unittest.TestCase):
         self.assertEqual(self.svc.admission_reserved, 0)
         self.assertFalse(self.svc.status["busy"])
         self.assertEqual(self.svc.last_explicit_spill["transferred"], 1)
+        status, repeat = self.post(path, {"operation_id": "a" * 32}, headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(repeat, body)
+        self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
+        with urllib.request.urlopen(urllib.request.Request(self.base + path + "/" + "a" * 32, headers=headers)) as response:
+            self.assertEqual(json.loads(response.read()), body)
+
+    def test_explicit_spill_disconnect_retains_fifo_and_recoverable_result(self):
+        import socket
+        self.svc.api_key = "spill-test-key"
+        self.addCleanup(setattr, self.svc, "api_key", None)
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        self.svc.explicit_spill_operations.clear()
+        path = "/v1/conversation-cache/spill"
+        op = "b" * 32
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer spill-test-key"}
+        self.engine.script = ["SESSION 0 100\n", 1.0, "SESSION 100 100\n",
+                              "SESSION 0 20\n", "SESSION 20 20\n", "SPILL_DONE 1 1 0 80 100 0 0 ok\n"]
+        payload = json.dumps({"operation_id": op}).encode()
+        with socket.create_connection(("127.0.0.1", self.httpd.server_address[1]), timeout=5) as conn:
+            conn.sendall((f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.httpd.server_address[1]}\r\n"
+                          f"Authorization: Bearer spill-test-key\r\nContent-Type: application/json\r\n"
+                          f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload)
+            deadline = time.monotonic() + 5
+            while not self.engine.proc.sent and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
+        self.assertFalse(self.svc.fifo.acquire(blocking=False))
+        self.assertEqual(self.svc.admission_reserved, 1)
+        self.assertEqual(self.post(path, {"operation_id": "c" * 32}, headers)[0], 409)
+        deadline = time.monotonic() + 5
+        while self.svc.admission_reserved and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.svc.admission_reserved, 0)
+        with urllib.request.urlopen(urllib.request.Request(self.base + path + "/" + op, headers=headers)) as response:
+            result = json.loads(response.read())
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["transferred"], 1)
+        self.assertEqual(self.post(path, {"operation_id": op}, headers), (200, result))
+        self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
 
     def test_explicit_spill_result_requires_completed_file_pair(self):
         self.engine.can_spill_parked = True

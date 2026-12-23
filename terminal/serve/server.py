@@ -5402,6 +5402,8 @@ class Service:
         self.max_queue: int | None = None
         self.queue_timeout_s: float | None = None
         self.admission_reserved = 0
+        self.explicit_spill_operations = {}  # bounded by admission, never silently evicted
+        self.explicit_spill_epoch = uuid.uuid4().hex
         self.admission_rejected = 0
         self.queue_timeouts = 0
         self.client_disconnect_cancels = 0
@@ -5694,9 +5696,23 @@ class Service:
             cancel.set()
         return len(active)
 
-    def spill_parked(self) -> tuple[int, dict]:
+    def spill_operation(self, operation_id, owner):
+        with self.status_lock:
+            record = self.explicit_spill_operations.get(operation_id)
+            if record is None or record['owner'] != owner:
+                return 404, {'error': {'message': 'operation not found in this server instance'}}
+            return record['code'], dict(record['body'])
+
+    def spill_parked(self, operation_id=None, owner=None) -> tuple[int, dict]:
         def error(code, message):
             return code, {"error": {"message": message}}
+        operation_id = operation_id or uuid.uuid4().hex
+        with self.status_lock:
+            existing = self.explicit_spill_operations.get(operation_id)
+            if existing is not None:
+                if existing["owner"] != owner:
+                    return error(404, "operation not found")
+                return existing["code"], dict(existing["body"])
         if not self.fifo.acquire(blocking=False):
             return error(409, "a request is running or queued")
         owned = False
@@ -5708,17 +5724,35 @@ class Service:
                     return error(503, "the model is not loaded")
                 if not getattr(self.engine, "can_spill_parked", False) or getattr(self.engine, "batch", 0):
                     return error(501, "explicit spill is not supported by this engine")
+                existing = self.explicit_spill_operations.get(operation_id)
+                if existing is not None:
+                    if existing["owner"] != owner:
+                        return error(404, "operation not found")
+                    return existing["code"], dict(existing["body"])
+                # Never forget a key and accidentally execute it again. Bound memory
+                # by refusing new IDs, rather than silently expiring deduplication.
+                if len(self.explicit_spill_operations) >= 4096:
+                    return error(503, "operation history full; new spill refused")
+                self.explicit_spill_operations[operation_id] = {
+                    "owner": owner, "code": 202, "body": {"status": "running",
+                    "operation_id": operation_id, "server_instance": self.explicit_spill_epoch}}
                 self.admission_reserved += 1
                 owned = True
                 self.status.update(busy=True, phase="spilling parked conversations",
                                    started=time.time(), first_token=None,
                                    prompt_tokens=None, generated=None, max_tokens=None)
-            result = self.engine.spill_parked()
-            with self.status_lock:
-                self.last_explicit_spill = {**result, "at": time.time()}
+            try:
+                result = self.engine.spill_parked()
+            except Exception:
+                # The command may have committed before the transport failed.
+                result = {"status": "unknown", "reason": "operation outcome unknown"}
+            result = {**result, "operation_id": operation_id, "server_instance": self.explicit_spill_epoch}
             code = {"ok": 200, "partial": 200, "busy": 409, "refused": 409, "unknown": 503, "failed": 500}[result["status"]]
             if result["status"] == "failed" and result["reason"] == "insufficient SSD capacity":
                 code = 507
+            with self.status_lock:
+                self.explicit_spill_operations[operation_id] = {"owner": owner, "code": code, "body": dict(result)}
+                self.last_explicit_spill = {**result, "at": time.time()}
             return code, result
         finally:
             if owned:
@@ -6809,6 +6843,7 @@ class Service:
         return {
             "service": "strata", "model": self.model,
             "explicit_spill": {"supported": bool(self.loaded() and getattr(self.engine, "can_spill_parked", False)),
+                               "server_instance": self.explicit_spill_epoch,
                                "last": getattr(self, "last_explicit_spill", None)},
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
@@ -9263,6 +9298,19 @@ def make_handler(svc: Service):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/v1/") and self._foreign_page(body=False):
                 return
+            if path.startswith("/v1/conversation-cache/spill/"):
+                if not self._authorized():
+                    return
+                if not svc.api_key:
+                    self._json(403, {"error": {"message": "explicit spill requires configured API authentication"}})
+                    return
+                operation_id = path.rsplit("/", 1)[-1]
+                if not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+                    self._json(400, {"error": {"message": "invalid operation ID"}})
+                    return
+                code, body = svc.spill_operation(operation_id, self.key_id)
+                self._json(code, body)
+                return
             if path.startswith("/tool-media/"):
                 if not self._authorized():
                     return
@@ -9784,9 +9832,11 @@ def make_handler(svc: Service):
                         return
                     if not self._own_page("parked conversations can be spilled"):
                         return
-                    if req or urlsplit(self.path).query:
-                        raise ValueError("explicit spill accepts only an empty JSON object and no query")
-                    code, body = svc.spill_parked()
+                    operation_id = req.get("operation_id")
+                    if (set(req) != {"operation_id"} or not isinstance(operation_id, str)
+                            or not re.fullmatch(r"[0-9a-f]{32}", operation_id) or urlsplit(self.path).query):
+                        raise ValueError("explicit spill requires a client-generated 32-digit lowercase hexadecimal operation_id")
+                    code, body = svc.spill_parked(operation_id, self.key_id)
                     self._json(code, body)
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
