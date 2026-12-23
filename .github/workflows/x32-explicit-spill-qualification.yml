@@ -13,7 +13,7 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: '94437846efd185441345f4837f2f3b840cdbe5d2'
+  SOURCE_SHA: '47f90f06be914ff36f2454688f7ceac85bffd262'
 
 jobs:
   linux:
@@ -88,7 +88,7 @@ jobs:
               skipped=[c for c in cases if c.find("skipped") is not None]
               for c in cases:
                   print("CASE",c.get("classname"),c.get("name"),"FAIL" if c in bad else "SKIP" if c in skipped else "PASS",flush=True)
-              required=["test_explicit_spill_endpoint","test_explicit_spill_result_requires_completed_file_pair","test_explicit_spill_errors_are_redacted_and_classified","test_explicit_spill_bad_protocol_ends_engine","test_explicit_spill_disconnect_retains_fifo_and_recoverable_result","test_explicit_spill_reordered_file_kind_rejected"]
+              required=["test_explicit_spill_endpoint","test_explicit_spill_result_requires_completed_file_pair","test_explicit_spill_errors_are_redacted_and_classified","test_explicit_spill_bad_protocol_ends_engine","test_explicit_spill_disconnect_retains_fifo_and_recoverable_result","test_explicit_spill_reordered_file_kind_rejected","test_explicit_spill_concurrent_operation_id","test_explicit_spill_rollback_incomplete_is_terminal","test_explicit_spill_inconsistent_terminal_counts_rejected"]
               covered=all(any(c.get("name")==n and c not in bad and c not in skipped for c in cases) for n in required)
               print("SUMMARY",len(cases),"failures",len(bad),"skips",len(skipped),"required coverage",covered,flush=True)
               allowed=all(os.name=="nt" and c.get("name")=="test_restore_of_a_link_reaches_the_engine_which_decides" for c in skipped)
@@ -203,7 +203,7 @@ jobs:
               skipped=[c for c in cases if c.find("skipped") is not None]
               for c in cases:
                   print("CASE",c.get("classname"),c.get("name"),"FAIL" if c in bad else "SKIP" if c in skipped else "PASS",flush=True)
-              required=["test_explicit_spill_endpoint","test_explicit_spill_result_requires_completed_file_pair","test_explicit_spill_errors_are_redacted_and_classified","test_explicit_spill_bad_protocol_ends_engine","test_explicit_spill_disconnect_retains_fifo_and_recoverable_result","test_explicit_spill_reordered_file_kind_rejected"]
+              required=["test_explicit_spill_endpoint","test_explicit_spill_result_requires_completed_file_pair","test_explicit_spill_errors_are_redacted_and_classified","test_explicit_spill_bad_protocol_ends_engine","test_explicit_spill_disconnect_retains_fifo_and_recoverable_result","test_explicit_spill_reordered_file_kind_rejected","test_explicit_spill_concurrent_operation_id","test_explicit_spill_rollback_incomplete_is_terminal","test_explicit_spill_inconsistent_terminal_counts_rejected"]
               covered=all(any(c.get("name")==n and c not in bad and c not in skipped for c in cases) for n in required)
               print("SUMMARY",len(cases),"failures",len(bad),"skips",len(skipped),"required coverage",covered,flush=True)
               allowed=all(os.name=="nt" and c.get("name")=="test_restore_of_a_link_reaches_the_engine_which_decides" for c in skipped)
