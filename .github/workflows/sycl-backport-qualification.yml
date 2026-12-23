@@ -1,0 +1,96 @@
+name: SYCL slot capacity backport qualification (fork self-hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '1'
+  CTEST_PARALLEL_LEVEL: '2'
+  SOURCE_SHA: 'd1df1744b39dac4ccd4cf8336cc894e47cc161e2'
+
+jobs:
+  sycl:
+    # The engine needs oneAPI 2026.1 or newer (engine/sycl/include/dpct/util.hpp uses the entangle and chunked_partition extensions, which the
+    # 2025.3.2 compiler does not have: it stops at "no member named 'entangle'"; the intel/oneapi-basekit images end at 2025.3), so the
+    # compiler comes from Intel's apt repository at a pinned version.
+    name: SYCL oneAPI 2026.1
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    timeout-minutes: 120
+    container:
+      image: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+      options: --init
+    steps:
+      - name: Tools and oneAPI 2026.1
+        shell: bash
+        run: |
+          set -eo pipefail
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build python3 binutils wget gpg
+          wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" > /etc/apt/sources.list.d/oneAPI.list
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 intel-oneapi-mkl-devel-2026.1=2026.1.0-236
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Compile SYCL
+        shell: bash
+        run: |
+          set -eo pipefail
+          df -h "$RUNNER_TEMP"
+          free -m
+          scratch=$(mktemp -d "$RUNNER_TEMP/strata-backend.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          export TMPDIR="$scratch/tmp"
+          mkdir -p "$TMPDIR"
+          . /opt/intel/oneapi/setvars.sh --force >/dev/null
+          icpx --version
+          cmake -S engine/sycl -B "$scratch/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+            -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=ON
+          cmake --build "$scratch/build" --target strata -j 1
+          binary="$scratch/build/strata"
+          test -s "$binary"
+          test -x "$binary"
+          sha256sum "$binary"
+          readelf -d "$binary" > "$scratch/dynamic.txt"
+          cat "$scratch/dynamic.txt"
+          if grep -Ei 'NEEDED.*(ggml|mmq)' "$scratch/dynamic.txt"; then
+            echo "Unexpected ggml/MMQ dependency"; exit 1
+          fi
+          echo "SYCL compile/link PASS (no GPU execution)"
