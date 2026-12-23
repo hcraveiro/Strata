@@ -334,7 +334,8 @@ public:
     /// (persist null, or the stable one held by another engine) behaves as before.
     bool open(const std::filesystem::path& root, uint64_t cap, std::string& error, size_t* cleaned = nullptr,
               const SessionFileIdentity* persist = nullptr, size_t* adopted = nullptr,
-              const std::vector<std::filesystem::path>& peers = {}) {
+              const std::vector<std::filesystem::path>& peers = {},
+              const std::function<int(const char*)>& adoption_fault = {}) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         peers_.clear();
@@ -345,7 +346,14 @@ public:
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
-            const size_t n = adopt_locked(*persist, ns_.dir());
+            const size_t n = adopt_locked(*persist, ns_.dir(), false, 0, adoption_fault);
+            if (n == SIZE_MAX) {
+                // Enumeration was incomplete. Do not expose a partial tier,
+                // or delete any of its persistent files when closing it.
+                error = "persistent spill namespace enumeration incomplete";
+                ns_.close();
+                return false;
+            }
             if (adopted) *adopted = n;
         }
         if (ok && persist) {   // the other replicas' folders: read-only, listed beside our own entries
@@ -919,14 +927,23 @@ private:
     /// Lists the entries `dir` holds (mu_ held): a session file whose index file reads back, whose size is the one written and
     /// whose identity is `id` is adopted, oldest use (the index file's time) first.  `peer`: another replica's folder - nothing
     /// is deleted there, and each serial is prefixed with the folder's number so two folders may hold the same serial.
-    size_t adopt_locked(const SessionFileIdentity& id, const std::filesystem::path& dir, bool peer = false, uint64_t prefix = 0) {
+    size_t adopt_locked(const SessionFileIdentity& id, const std::filesystem::path& dir, bool peer = false, uint64_t prefix = 0,
+                        const std::function<int(const char*)>& fault = {}) {
         namespace fs = std::filesystem;
         struct Found { Entry e; fs::file_time_type t; };
         std::vector<Found> found;
         std::error_code ec;
         std::vector<fs::path> all;
-        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
-        if (ec && !peer) explicit_blocked_ = true;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            all.push_back(it->path());
+            if (fault) {
+                const int injected = fault("enumeration");
+                if (injected) { ec = std::error_code(injected, std::generic_category()); break; }
+            }
+        }
+        // No mutation or partial adoption until the full listing is known.
+        // Peer scans leave the existing read-only view unchanged on failure.
+        if (ec) return peer ? entries_.size() : SIZE_MAX;
         std::vector<uint64_t> seen;
         for (const auto& p : all) {
             uint64_t observed = 0;

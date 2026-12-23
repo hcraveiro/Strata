@@ -99,6 +99,13 @@ int main() {
                       s.bytes() == before && s.budget().reserved == 0,
                       "explicit: metadata fault rolls back only new publication");
             }
+            SessionWriteOptions no_space;
+            no_space.fault = [](const char* step) { return std::string(step) == "write" ? ENOSPC : 0; };
+            check(!s.put_explicit(second, id, 0, error, serial, cleanup, {}, no_space) &&
+                  error == "explicit spill: insufficient SSD capacity" && !serial && !cleanup &&
+                  s.size() == 1 && s.find(old) && s.bytes() == before && s.budget().reserved == 0 &&
+                  second.live.gdn == std::vector<uint8_t>(4096, 8),
+                  "explicit: ENOSPC after session publication preserves RAM and old pair");
             check(s.put_explicit(second, id, 0, error, serial, cleanup) &&
                   serial != old && s.size() == 2 && s.find(old),
                   "explicit: grown conversation does not supersede existing SSD entry");
@@ -323,6 +330,54 @@ int main() {
             size_t adopted = 0;
             check(s.open(root, 8 * GiB, error, nullptr, &id, &adopted) && adopted == 1 && s.find(1),
                   "index: reject trailing bytes and overflowing count, retain valid pair");
+        }
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+
+    {
+        const auto root = fs::temp_directory_path() /
+            ("strata-spill-incomplete-enumeration-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{501, 511};
+        std::string error;
+        fs::path dir;
+        SavedConversation image;
+        image.live.ids = {501, 502};
+        image.live.gdn.assign(4096, 42);
+        uint64_t serial = 0;
+        bool cleanup = false;
+        {
+            ConversationSpill s;
+            check(s.open(root, 8 * GiB, error, nullptr, &id), "enumeration: open");
+            check(s.put_explicit(image, id, 0, error, serial, cleanup), "enumeration: publish old pair");
+            dir = s.dir();
+            touch(dir / "conv-99.session");
+            touch(dir / "conv-100.meta");
+        }
+        {
+            ConversationSpill s;
+            size_t adopted = 99, observed = 0;
+            auto fault = [&](const char* step) {
+                return std::string(step) == "enumeration" && ++observed == 2 ? EIO : 0;
+            };
+            check(!s.open(root, 8 * GiB, error, nullptr, &id, &adopted, {}, fault) &&
+                  observed == 2 && !s.enabled() && s.size() == 0 && adopted == 0 && s.bytes() == 0,
+                  "enumeration: partial scan disables tier with no adoption");
+            check(!s.put_explicit(image, id, 0, error, serial, cleanup) && !s.put(image, id, error, &serial),
+                  "enumeration: both writes unavailable");
+            SavedConversation back;
+            check(!s.take_serial(1, id, {}, back, error), "enumeration: read unavailable");
+            check(fs::exists(dir / "conv-1.session") && fs::exists(dir / "conv-1.meta") &&
+                  fs::exists(dir / "conv-99.session") && fs::exists(dir / "conv-100.meta"),
+                  "enumeration: failed scan deletes nothing");
+        }
+        {
+            ConversationSpill s;
+            size_t adopted = 0;
+            check(s.open(root, 8 * GiB, error, nullptr, &id, &adopted) && adopted == 1 && s.find(1),
+                  "enumeration: complete restart recovers existing pair");
+            check(s.put_explicit(image, id, 0, error, serial, cleanup) && serial == 101,
+                  "enumeration: successful scan consumes observed orphan identities");
         }
         std::error_code ec;
         fs::remove_all(root, ec);

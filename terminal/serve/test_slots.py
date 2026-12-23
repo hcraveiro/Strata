@@ -194,6 +194,7 @@ class Slots(unittest.TestCase):
             self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
         self.assertFalse(self.svc.fifo.acquire(blocking=False))
         self.assertEqual(self.svc.admission_reserved, 1)
+        self.assertEqual(self.post(path, {"operation_id": op, "server_instance": self.svc.explicit_spill_epoch}, headers)[0], 202)
         self.assertEqual(self.post(path, {"operation_id": "c" * 32, "server_instance": self.svc.explicit_spill_epoch}, headers)[0], 409)
         deadline = time.monotonic() + 5
         while self.svc.admission_reserved and time.monotonic() < deadline:
@@ -205,6 +206,108 @@ class Slots(unittest.TestCase):
         self.assertEqual(result["transferred"], 1)
         self.assertEqual(self.post(path, {"operation_id": op, "server_instance": self.svc.explicit_spill_epoch}, headers), (200, result))
         self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
+
+    def test_explicit_spill_concurrent_operation_id(self):
+        from unittest.mock import patch
+        self.svc.explicit_spill_operations.clear()
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        acquired, allow_admission, dispatched, finish = (threading.Event() for _ in range(4))
+        real_fifo = self.svc.fifo
+        results = {}
+        calls = []
+
+        class GatedFIFO:
+            def acquire(self, *args, **kwargs):
+                ok = real_fifo.acquire(*args, **kwargs)
+                if ok:
+                    acquired.set()
+                    if not allow_admission.wait(5):
+                        real_fifo.release()
+                        raise RuntimeError("admission test deadline")
+                return ok
+
+            def release(self):
+                real_fifo.release()
+
+        def engine_spill():
+            calls.append("SPILL_PARKED")
+            dispatched.set()
+            if not finish.wait(5):
+                raise RuntimeError("dispatch test deadline")
+            return {"status": "ok", "reason": "ok"}
+
+        def post(name, owner):
+            results[name] = self.svc.spill_parked("d" * 32, owner)
+
+        with patch.object(self.svc, "fifo", GatedFIFO()), patch.object(self.engine, "spill_parked", engine_spill):
+            first = threading.Thread(target=post, args=("first", "owner"))
+            duplicate = threading.Thread(target=post, args=("duplicate", "owner"))
+            first.start()
+            try:
+                self.assertTrue(acquired.wait(5))
+                duplicate.start()
+                # Give the second caller a chance to enter while the first has
+                # acquired FIFO but has not published the operation record.
+                duplicate.join(0.1)
+                allow_admission.set()
+                self.assertTrue(dispatched.wait(5))
+                duplicate.join(5)
+                self.assertFalse(duplicate.is_alive())
+                self.assertEqual(results["duplicate"][0], 202)
+                self.assertEqual(results["duplicate"][1]["status"], "running")
+                self.assertEqual(self.svc.spill_operation("d" * 32, "owner"), results["duplicate"])
+                self.assertEqual(self.svc.spill_parked("d" * 32, "other")[0], 404)
+                self.assertEqual(self.svc.spill_operation("d" * 32, "other")[0], 404)
+            finally:
+                allow_admission.set()
+                finish.set()
+                first.join(5)
+                if duplicate.ident is not None:
+                    duplicate.join(5)
+            self.assertEqual(results["first"][0], 200)
+            self.assertEqual(self.svc.spill_parked("d" * 32, "owner"), results["first"])
+            self.assertEqual(calls, ["SPILL_PARKED"])
+            self.assertEqual(self.svc.admission_reserved, 0)
+
+    def test_explicit_spill_rollback_incomplete_is_terminal(self):
+        self.svc.api_key = "spill-test-key"
+        self.addCleanup(setattr, self.svc, "api_key", None)
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        self.svc.explicit_spill_operations.clear()
+        path = "/v1/conversation-cache/spill"
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer spill-test-key"}
+        body = {"operation_id": "e" * 32, "server_instance": self.svc.explicit_spill_epoch}
+        self.engine.script = ["SPILL_FILE session 0 100\n", "SPILL_FILE session 100 100\n",
+                              "SPILL_FILE metadata 0 20\n", "SPILL_FILE metadata 20 20\n",
+                              "SPILL_DONE 1 0 1 0 0 1 0 rollback_incomplete\n"]
+        status, result = self.post(path, body, headers)
+        self.assertEqual(status, 500)
+        self.assertEqual(result["status"], "rollback_incomplete")
+        self.assertFalse(result["retryable"])
+        self.assertTrue(result["cleanup_failed"])
+        self.assertEqual(result["remaining"], 1)
+        self.assertEqual(self.post(path, body, headers), (status, result))
+        self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
+        with self.assertRaises(urllib.error.HTTPError) as response:
+            urllib.request.urlopen(urllib.request.Request(self.base + path + "/" + "e" * 32, headers=headers))
+        with response.exception as error:
+            self.assertEqual(error.code, 500)
+            self.assertEqual(json.loads(error.read()), result)
+
+    def test_explicit_spill_inconsistent_terminal_counts_rejected(self):
+        from serve.server import EngineDied
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        for terminal in ("SPILL_DONE 2 0 1 0 0 0 0 capacity\n",
+                         "SPILL_DONE 1 0 1 0 0 1 0 capacity\n",
+                         "SPILL_DONE 1 0 1 0 0 0 0 rollback_incomplete\n",
+                         "SPILL_DONE 0 0 0 0 0 0 0 capacity\n"):
+            self.fresh_engine()
+            self.engine.script = [terminal]
+            with self.assertRaises(EngineDied):
+                self.engine.spill_parked()
 
     def test_explicit_spill_reordered_file_kind_rejected(self):
         self.engine.can_spill_parked = True

@@ -3540,6 +3540,10 @@ class StrataEngine:
                     raw_reason = " ".join(f[8:])
                     published = transferred + release
                     if (published > candidates or cleanup > 1 or release > 1 or
+                            remaining < candidates - transferred or
+                            (cleanup and release) or bool(cleanup) != (raw_reason == "rollback_incomplete") or
+                            (raw_reason != "ok" and transferred == candidates) or
+                            (release and (len(completed_files) != 2 * published or last_done != total)) or
                             (not transferred and removed) or
                             len(completed_files) < 2 * published or len(completed_files) > 2 * published + 2 or
                             written != sum(completed_files[:2 * published:2]) or
@@ -3550,11 +3554,12 @@ class StrataEngine:
                     reason = ("ok" if raw_reason == "ok" else "insufficient SSD capacity"
                               if raw_reason == "capacity" else "rollback incomplete"
                               if raw_reason == "rollback_incomplete" else "transfer failed")
-                    return {"status": "ok" if reason == "ok" else "partial" if transferred else "failed",
+                    return {"status": "rollback_incomplete" if cleanup else
+                                      "ok" if reason == "ok" else "partial" if transferred else "failed",
                             "candidates": candidates, "transferred": transferred, "remaining": remaining,
                             "logical_bytes_removed": removed, "session_bytes_written": written,
                             "cleanup_failed": bool(cleanup), "release_failed": bool(release),
-                            "reason": reason}
+                            "reason": reason, **({"retryable": False} if cleanup or release else {})}
                 if f and f[0] in ("INFO", "WARN"):
                     continue
                 raise ValueError("unexpected spill response")
@@ -5713,35 +5718,31 @@ class Service:
         def error(code, message):
             return code, {"error": {"message": message}}
         operation_id = operation_id or uuid.uuid4().hex
-        with self.status_lock:
-            existing = self.explicit_spill_operations.get(operation_id)
-            if existing is not None:
-                if existing["owner"] != owner:
-                    return error(404, "operation not found")
-                return existing["code"], dict(existing["body"])
-        if not self.fifo.acquire(blocking=False):
-            return error(409, "a request is running or queued")
-        owned = False
+        identity = {"operation_id": operation_id, "server_instance": self.explicit_spill_epoch}
+        owned = acquired = False
         try:
+            # Lookup, nonblocking FIFO acquisition and publication are one
+            # admission transaction. Never wait for FIFO under status_lock.
             with self.status_lock:
+                existing = self.explicit_spill_operations.get(operation_id)
+                if existing is not None:
+                    if existing["owner"] != owner:
+                        return error(404, "operation not found")
+                    return existing["code"], dict(existing["body"])
+                if not self.fifo.acquire(blocking=False):
+                    return error(409, "a request is running or queued")
+                acquired = True
                 if self.draining or self.admission_reserved or self.status.get("busy") or self.status.get("queued"):
                     return error(409, "a request is running or queued, or the server is draining")
                 if not self.loaded():
                     return error(503, "the model is not loaded")
                 if not getattr(self.engine, "can_spill_parked", False) or getattr(self.engine, "batch", 0):
                     return error(501, "explicit spill is not supported by this engine")
-                existing = self.explicit_spill_operations.get(operation_id)
-                if existing is not None:
-                    if existing["owner"] != owner:
-                        return error(404, "operation not found")
-                    return existing["code"], dict(existing["body"])
-                # Never forget a key and accidentally execute it again. Bound memory
-                # by refusing new IDs, rather than silently expiring deduplication.
+                # Never forget a key and accidentally execute it again.
                 if len(self.explicit_spill_operations) >= 4096:
                     return error(503, "operation history full; new spill refused")
                 self.explicit_spill_operations[operation_id] = {
-                    "owner": owner, "code": 202, "body": {"status": "running",
-                    "operation_id": operation_id, "server_instance": self.explicit_spill_epoch}}
+                    "owner": owner, "code": 202, "body": {"status": "running", **identity}}
                 self.admission_reserved += 1
                 owned = True
                 self.status.update(busy=True, phase="spilling parked conversations",
@@ -5749,13 +5750,17 @@ class Service:
                                    prompt_tokens=None, generated=None, max_tokens=None)
             try:
                 result = self.engine.spill_parked()
+                code = {"ok": 200, "partial": 200, "busy": 409, "refused": 409, "unknown": 503,
+                        "failed": 500, "rollback_incomplete": 500}[result["status"]]
+                if result["status"] == "failed" and result["reason"] == "insufficient SSD capacity":
+                    code = 507
             except Exception:
                 # The command may have committed before the transport failed.
-                result = {"status": "unknown", "reason": "operation outcome unknown"}
-            result = {**result, "operation_id": operation_id, "server_instance": self.explicit_spill_epoch}
-            code = {"ok": 200, "partial": 200, "busy": 409, "refused": 409, "unknown": 503, "failed": 500}[result["status"]]
-            if result["status"] == "failed" and result["reason"] == "insufficient SSD capacity":
-                code = 507
+                result = {"status": "unknown", "reason": "operation outcome unknown", "retryable": False}
+                code = 503
+            if result["status"] == "unknown":
+                result["retryable"] = False
+            result = {**result, **identity}
             with self.status_lock:
                 self.explicit_spill_operations[operation_id] = {"owner": owner, "code": code, "body": dict(result)}
                 self.last_explicit_spill = {**result, "at": time.time()}
@@ -5763,11 +5768,18 @@ class Service:
         finally:
             if owned:
                 with self.admission_changed:
+                    # Do not strand a running record after an unexpected exception.
+                    if self.explicit_spill_operations[operation_id]["code"] == 202:
+                        result = {"status": "unknown", "reason": "operation outcome unknown",
+                                  "retryable": False, **identity}
+                        self.explicit_spill_operations[operation_id] = {"owner": owner, "code": 503, "body": result}
+                        self.last_explicit_spill = {**result, "at": time.time()}
                     self.status["busy"] = False
                     self.last_request_at = time.time()
                     self.admission_reserved -= 1
                     self.admission_changed.notify_all()
-            self.fifo.release()
+            if acquired:
+                self.fifo.release()
 
     def slot_action(self, slot: str, action: str, filename) -> tuple[int, dict]:
         """llama-server's POST /slots/{id}?action=save|restore {"filename": ...}: the conversation the engine holds,
