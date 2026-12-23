@@ -224,6 +224,37 @@ int main() {
         fs::remove_all(path, ec);
     }
 
+    {
+        const auto path = fs::temp_directory_path() /
+            ("strata-spill-collision-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{201, 211};
+        std::string error;
+        {
+            ConversationSpill s;
+            check(s.open(path, 8 * GiB, error, nullptr, &id), "collision: persistent tier");
+            const auto f = s.dir() / "conv-1.session";
+            const auto m = s.dir() / "conv-2.meta";
+            touch(f);
+            touch(m);
+            SavedConversation image;
+            image.live.ids = {201, 202};
+            image.live.gdn.assign(4096, 42);
+            uint64_t serial = 0;
+            bool cleanup = false;
+            check(!s.put_explicit(image, id, 0, error, serial, cleanup) &&
+                  !serial && fs::file_size(f) == 1 && s.size() == 0,
+                  "collision: explicit refuses occupied session");
+            check(!s.put(image, id, error, &serial) && fs::file_size(m) == 1 &&
+                  fs::file_size(f) == 1 && s.size() == 0 && s.budget().reserved == 0,
+                  "collision: automatic refuses occupied metadata before eviction");
+            check(s.put_explicit(image, id, 0, error, serial, cleanup) && serial == 3 &&
+                  fs::file_size(f) == 1 && fs::file_size(m) == 1,
+                  "collision: retry uses fresh identity and preserves existing names");
+        }
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+
     // the names a clean may touch
     check(spill_detail::is_namespace_name("123-0123456789abcdef"), "pid-16 hex");
     for (const char* n : {"123-0123456789ABCDEF", "123-0123456789abcde", "-0123456789abcdef", "12a-0123456789abcdef",

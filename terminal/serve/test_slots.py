@@ -163,6 +163,28 @@ class Slots(unittest.TestCase):
         self.assertFalse(self.svc.status["busy"])
         self.assertEqual(self.svc.last_explicit_spill["transferred"], 1)
 
+    def test_explicit_spill_result_requires_completed_file_pair(self):
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        from serve.server import EngineDied
+        self.engine.script = ["SESSION 0 100\n", "SESSION 100 100\n",
+                              "SPILL_DONE 1 1 0 80 100 0 0 ok\n"]
+        with self.assertRaises(EngineDied):
+            self.engine.spill_parked()
+        self.assertTrue(self.engine.ended)
+
+    def test_explicit_spill_errors_are_redacted_and_classified(self):
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        for reason, code in (("explicit spill: insufficient SSD capacity", 507),
+                             ("session file: /private/path: write failed", 500)):
+            self.fresh_engine()
+            self.engine.script = [f"SPILL_DONE 1 0 1 0 0 0 0 {reason}\n"]
+            status, body = self.svc.spill_parked()
+            self.assertEqual(status, code)
+            self.assertNotIn("/private/path", str(body))
+            self.assertEqual(self.svc.admission_reserved, 0)
+
     def test_explicit_spill_bad_protocol_ends_engine(self):
         self.engine.can_spill_parked = True
         self.addCleanup(setattr, self.engine, "can_spill_parked", False)

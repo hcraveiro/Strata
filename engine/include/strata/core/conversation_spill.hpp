@@ -397,6 +397,16 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
+            if (next_serial_ == 0 || next_serial_ == UINT64_MAX) {
+                error = "SSD serial exhausted";
+                return false;
+            }
+            serial = next_serial_++;
+            f = ns_.file_for(serial);
+            if (!destination_absent(f) || !destination_absent(meta_path(f))) {
+                error = "SSD destination collision or inaccessible path";
+                return false;
+            }
             while (!budget_.reserve(need)) {
                 size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
                 for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
@@ -405,12 +415,14 @@ public:
                 if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
                 drop_locked(victim);
             }
-            serial = next_serial_++;
-            f = ns_.file_for(serial);
+
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
-        if (!ok) {
+        SessionWriteOptions write_options;
+        write_options.no_replace = true;
+        SessionStatus write_status;
+        const bool ok = session_file_write(f.string(), image, id, written, error, write_options, &write_status);
+        if (!ok && write_status.published) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
         }
@@ -458,6 +470,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         serial_out = 0;
         cleanup_failed = false;
+        error.clear();
         if (!enabled_locked() || !ns_.persistent() || ns_.readonly() ||
             !peers_.empty() || budget_.reserved != 0 || explicit_blocked_ ||
             id.model != peer_id_.model || id.config != peer_id_.config) {
@@ -494,7 +507,7 @@ public:
                 return false;
             }
             Entry e;
-            e.serial = next_serial_;
+            e.serial = next_serial_++;
             e.file = ns_.file_for(e.serial);
             e.bytes = payload;
             e.cvec = image.cvec;
@@ -510,13 +523,7 @@ public:
             }
             f = e.file;
             m = meta_path(f);
-            const auto absent = [](const std::filesystem::path& p) {
-                std::error_code ec;
-                auto st = std::filesystem::symlink_status(p, ec);
-                return st.type() == std::filesystem::file_type::not_found &&
-                    (!ec || ec == std::errc::no_such_file_or_directory);
-            };
-            if (!absent(f) || !absent(m)) {
+            if (!destination_absent(f) || !destination_absent(m)) {
                 error = "explicit spill: destination collision or inaccessible path";
                 return false;
             }
@@ -535,7 +542,7 @@ public:
             const auto avail = std::filesystem::space(ns_.dir(), ec).available;
             // Direct I/O can temporarily pad each file to its alignment.
             constexpr uint64_t padding = 8192;
-            if (ec || meta.size() > UINT64_MAX - padding ||
+            if (ec || meta.size() > UINT64_MAX - padding || floor > UINT64_MAX - uint64_t(meta.size()) - padding ||
                 !admission.reserve_explicit(payload, uint64_t(meta.size()) + padding, avail, floor)) {
                 error = "explicit spill: insufficient SSD capacity";
                 return false;
@@ -549,7 +556,7 @@ public:
             opt.durable = true;
             opt.min_free_bytes = std::max(opt.min_free_bytes, floor + uint64_t(meta.size()) + padding);
             auto mo = meta_options;
-            ++next_serial_;
+            const auto committed_serial = e.serial;
             budget_.reserved += need;
             reserved = true;
             size_t written = 0;
@@ -564,7 +571,7 @@ public:
             e.used = ++tick_;
             entries_.push_back(std::move(e));
             budget_.finish(need, payload);
-            serial_out = next_serial_ - 1;
+            serial_out = committed_serial;
             return true;
         } catch (...) {
             rollback();
@@ -782,6 +789,12 @@ private:
         }
         return m;
     }
+    static bool destination_absent(const std::filesystem::path& p) {
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(p, ec);
+        return st.type() == std::filesystem::file_type::not_found &&
+            (!ec || ec == std::errc::no_such_file_or_directory);
+    }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
     /// the least recently used entry this process wrote (SIZE_MAX: none - a peer's entries are never evicted here)
     size_t lru_locked() const {
@@ -867,6 +880,7 @@ private:
             if (std::fclose(fp) != 0 || !ok) { std::error_code ec; std::filesystem::remove(t, ec); return false; }
         }
         std::error_code ec;
+        if (!destination_absent(m)) { std::filesystem::remove(t, ec); return false; }
         std::filesystem::rename(t, m, ec);
         if (ec) { std::filesystem::remove(t, ec); return false; }
         return true;

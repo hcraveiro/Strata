@@ -3484,6 +3484,7 @@ class StrataEngine:
         silence = float(self.silence_s or 60)
         deadline = time.monotonic() + silence
         last_done, total = -1, None
+        completed_files = []
         def count(value):
             if not value.isascii() or not value.isdigit() or len(value) > 20:
                 raise ValueError("invalid spill count")
@@ -3514,6 +3515,8 @@ class StrataEngine:
                     elif total != size or done <= last_done or done - last_done > 16 * 1024**2:
                         raise ValueError("invalid progress sequence")
                     last_done = done
+                    if done == total:
+                        completed_files.append(total)
                     deadline = time.monotonic() + silence
                     continue
                 if f and f[0] == "SWAIT" and len(f) == 3:
@@ -3523,16 +3526,24 @@ class StrataEngine:
                     deadline = time.monotonic() + max(silence, seconds)
                     continue
                 if f and f[0] == "SPILL_ERR" and len(f) >= 2:
-                    reason = " ".join(f[1:])
-                    return {"status": "busy" if reason == "busy" else "refused",
+                    raw_reason = " ".join(f[1:])
+                    reason = raw_reason if raw_reason in ("busy", "unsupported", "invalid arguments", "async copy failed") else "operation outcome unknown"
+                    return {"status": "busy" if reason == "busy" else "refused" if reason != "operation outcome unknown" else "unknown",
                             "reason": reason}
                 if f and f[0] == "SPILL_DONE" and len(f) >= 9:
                     candidates, transferred, remaining, removed, written, cleanup, release = map(count, f[1:8])
-                    reason = " ".join(f[8:])
-                    if (transferred > candidates or cleanup > 1 or release > 1 or
-                            (reason == "ok" and (cleanup or release or transferred != candidates)) or
+                    raw_reason = " ".join(f[8:])
+                    published = transferred + release
+                    if (published > candidates or cleanup > 1 or release > 1 or
+                            (not transferred and removed) or
+                            len(completed_files) < 2 * published or
+                            written != sum(completed_files[:2 * published:2]) or
+                            (raw_reason == "ok" and (cleanup or release or transferred != candidates or
+                             len(completed_files) != 2 * published or (total is not None and last_done != total))) or
                             (transferred and (not removed or not written))):
                         raise ValueError("inconsistent spill result")
+                    reason = ("ok" if raw_reason == "ok" else "insufficient SSD capacity"
+                              if raw_reason == "explicit spill: insufficient SSD capacity" else "transfer failed")
                     return {"status": "ok" if reason == "ok" else "partial" if transferred else "failed",
                             "candidates": candidates, "transferred": transferred, "remaining": remaining,
                             "logical_bytes_removed": removed, "session_bytes_written": written,
@@ -5705,7 +5716,10 @@ class Service:
             result = self.engine.spill_parked()
             with self.status_lock:
                 self.last_explicit_spill = {**result, "at": time.time()}
-            return {"ok": 200, "partial": 200, "busy": 409, "refused": 409, "failed": 507}[result["status"]], result
+            code = {"ok": 200, "partial": 200, "busy": 409, "refused": 409, "unknown": 503, "failed": 500}[result["status"]]
+            if result["status"] == "failed" and result["reason"] == "insufficient SSD capacity":
+                code = 507
+            return code, result
         finally:
             if owned:
                 with self.admission_changed:
