@@ -67,6 +67,70 @@ struct ThrowingPool : SegmentPoolBudget {
     }
 };
 
+void explicit_spill_selection() {
+    ConversationCache cache(1u << 20, 16);
+    cache.set_gdsf(false);
+    size_t sink_calls = 0;
+    cache.set_evict_sink([&](SavedConversation&&) { ++sink_calls; });
+    auto add = [&](SavedConversation s) {
+        check(cache.put(std::move(s)), "park selection fixture");
+        return cache.serial_at(cache.size() - 1);
+    };
+    const auto first = add(image({1, 2}));
+    auto pinned = image({3, 4});
+    pinned.checkpoints.emplace_back();
+    pinned.checkpoints.back().pinned = true;
+    const auto pin = add(std::move(pinned));
+    const auto guarded = add(image({5, 6}));
+    auto pending = image({7, 8});
+    pending.pending = std::make_shared<int>(1);
+    const auto async = add(std::move(pending));
+    auto device = image({9, 10});
+    device.kv.emplace_back();
+    device.kv.back().dev_tag = 1;
+    const auto gpu = add(std::move(device));
+    auto split = image({11, 12});
+    split.stage_images.emplace_back();
+    const auto multi = add(std::move(split));
+    const auto last = add(image({13, 14}));
+    auto live_pin = image({15, 16});
+    live_pin.live.pinned = true;
+    const auto lp = add(std::move(live_pin));
+    auto live_copy = image({17, 18});
+    live_copy.live_pending = std::make_shared<int>(1);
+    const auto lc = add(std::move(live_copy));
+    auto layer_copy = image({19, 20});
+    layer_copy.kv.emplace_back();
+    layer_copy.kv.back().pending = std::make_shared<int>(1);
+    const auto kc = add(std::move(layer_copy));
+    auto checkpoint = image({21, 22});
+    checkpoint.checkpoints.emplace_back();
+    checkpoint.checkpoints.back().dev_tag = 1;
+    const auto cp = add(std::move(checkpoint));
+    cache.guard(guarded);
+    const auto bytes = cache.bytes();
+    const auto count = cache.size();
+    const auto evictions = cache.evictions();
+    const auto superseded = cache.superseded();
+    const auto borrowed = cache.borrowed();
+    check(cache.explicit_spill_candidates() == std::vector<uint64_t>{first, last},
+          "explicit selection includes only eligible host snapshots in serial order");
+    for (auto serial : {pin, guarded, async, gpu, multi, lp, lc, kc, cp, uint64_t(0), last + 100})
+        check(!cache.explicit_spill_eligible(serial), "protected or absent snapshot excluded");
+    check(cache.size() == count && cache.bytes() == bytes &&
+          cache.evictions() == evictions && cache.superseded() == superseded &&
+          cache.borrowed() == borrowed && sink_calls == 0 &&
+          cache.serial_at(0) == first && cache.find(last) != nullptr,
+          "selection has no eviction, mutation or accounting side effect");
+    cache.unguard();
+    check(cache.explicit_spill_eligible(guarded), "guard release changes eligibility");
+    (void)cache.take(cache.index_of(first));
+    check(!cache.explicit_spill_eligible(first) && cache.explicit_spill_eligible(last),
+          "stable serial revalidation after index shift");
+    ConversationCache disabled(0, 0);
+    check(disabled.explicit_spill_candidates().empty(), "disabled cache has no candidates");
+}
+
 void pool_reclaim_allocation_failure() {
     constexpr size_t budget = 1u << 20, held = 256;
     ThrowingPool pool;
@@ -1849,6 +1913,7 @@ int main() {
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
     }
+    explicit_spill_selection();
     gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

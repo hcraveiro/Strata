@@ -562,6 +562,33 @@ public:
         const size_t i = index_of(serial);
         return i == SIZE_MAX ? nullptr : &entries_[i];
     }
+    // Explicit spill selection is deliberately stricter than ordinary eviction.
+    // Caller owns exclusive cache access; returned serials are candidates, not
+    // reservations. Revalidate before serialization and before removal.
+    bool explicit_spill_eligible(uint64_t serial) const {
+        if (!enabled() || serial == 0 || serial == guarded_) return false;
+        const auto* e = find(serial);
+        if (!e || e->live.ids.empty() || e->pinned() || e->live.pinned ||
+            e->pending || e->live_pending || !e->stage_images.empty()) return false;
+        const auto host_checkpoint = [](const ConversationCheckpoint& c) {
+            return c.dev_tag == 0 && c.stage_parts.empty();
+        };
+        if (!host_checkpoint(e->live)) return false;
+        for (const auto& c : e->checkpoints)
+            if (!host_checkpoint(c)) return false;
+        for (const auto& k : e->kv)
+            if (k.pending || k.dev_tag != 0) return false;
+        return true;
+    }
+
+    std::vector<uint64_t> explicit_spill_candidates() const {
+        std::vector<uint64_t> result;
+        result.reserve(entries_.size());
+        for (const auto serial : serials_)
+            if (explicit_spill_eligible(serial)) result.push_back(serial);
+        return result;
+    }
+
     // While a borrowed entry (the donor) is being restored, parking the outgoing conversation must not evict or drop
     // it: guard() it.  When the outgoing image fits only without it, make_room refuses before evicting anything and
     // guard_blocked() says so: the caller then takes the entry as before, so the conversation that was active a
