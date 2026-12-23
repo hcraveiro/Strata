@@ -1048,6 +1048,7 @@ class StrataEngine:
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
+        self.can_spill_parked = False
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
@@ -1138,6 +1139,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_spill_parked = "spill_parked" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -3471,6 +3473,78 @@ class StrataEngine:
         except (OSError, AttributeError, subprocess.TimeoutExpired):
             pass
 
+    def spill_parked(self) -> dict:
+        if not self.alive() or not self.can_spill_parked or self.batch:
+            raise ValueError("explicit spill is unavailable")
+        try:
+            self.proc.stdin.write("SPILL_PARKED\n")
+            self.proc.stdin.flush()
+        except OSError:
+            raise self._engine_died() from None
+        silence = float(self.silence_s or 60)
+        deadline = time.monotonic() + silence
+        last_done, total = -1, None
+        def count(value):
+            if not value.isascii() or not value.isdigit() or len(value) > 20:
+                raise ValueError("invalid spill count")
+            n = int(value)
+            if n > 2**64 - 1:
+                raise ValueError("spill count overflow")
+            return n
+        while True:
+            try:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise queue.Empty
+                line = self.lines.get(timeout=left)
+            except queue.Empty:
+                raise self._silent("the engine did not finish explicit spill within its progress deadline") from None
+            if line is None:
+                raise self._engine_died()
+            f = line.split()
+            try:
+                if f and f[0] == "SESSION" and len(f) == 3:
+                    done, size = count(f[1]), count(f[2])
+                    if not size or done > size:
+                        raise ValueError("invalid progress")
+                    if done == 0:
+                        if total is not None and last_done != total:
+                            raise ValueError("incomplete previous file")
+                        total = size
+                    elif total != size or done <= last_done or done - last_done > 16 * 1024**2:
+                        raise ValueError("invalid progress sequence")
+                    last_done = done
+                    deadline = time.monotonic() + silence
+                    continue
+                if f and f[0] == "SWAIT" and len(f) == 3:
+                    seconds = count(f[2])
+                    if f[1] not in ("spill_join", "flush", "publish") or not 0 < seconds <= SESSION_WAIT_MAX_S:
+                        raise ValueError("invalid spill allowance")
+                    deadline = time.monotonic() + max(silence, seconds)
+                    continue
+                if f and f[0] == "SPILL_ERR" and len(f) >= 2:
+                    reason = " ".join(f[1:])
+                    return {"status": "busy" if reason == "busy" else "refused",
+                            "reason": reason}
+                if f and f[0] == "SPILL_DONE" and len(f) >= 9:
+                    candidates, transferred, remaining, removed, written, cleanup, release = map(count, f[1:8])
+                    reason = " ".join(f[8:])
+                    if (transferred > candidates or cleanup > 1 or release > 1 or
+                            (reason == "ok" and (cleanup or release or transferred != candidates)) or
+                            (transferred and (not removed or not written))):
+                        raise ValueError("inconsistent spill result")
+                    return {"status": "ok" if reason == "ok" else "partial" if transferred else "failed",
+                            "candidates": candidates, "transferred": transferred, "remaining": remaining,
+                            "logical_bytes_removed": removed, "session_bytes_written": written,
+                            "cleanup_failed": bool(cleanup), "release_failed": bool(release),
+                            "reason": reason}
+                if f and f[0] in ("INFO", "WARN"):
+                    continue
+                raise ValueError("unexpected spill response")
+            except ValueError:
+                self.end_for_restart()
+                raise EngineDied("invalid explicit spill protocol; engine ended") from None
+
     def session_file(self, action: str, path: str) -> dict:
         with self._exclusive_control():
             return self._session_file(action, path)
@@ -5609,6 +5683,38 @@ class Service:
             cancel.set()
         return len(active)
 
+    def spill_parked(self) -> tuple[int, dict]:
+        def error(code, message):
+            return code, {"error": {"message": message}}
+        if not self.fifo.acquire(blocking=False):
+            return error(409, "a request is running or queued")
+        owned = False
+        try:
+            with self.status_lock:
+                if self.draining or self.admission_reserved or self.status.get("busy") or self.status.get("queued"):
+                    return error(409, "a request is running or queued, or the server is draining")
+                if not self.loaded():
+                    return error(503, "the model is not loaded")
+                if not getattr(self.engine, "can_spill_parked", False) or getattr(self.engine, "batch", 0):
+                    return error(501, "explicit spill is not supported by this engine")
+                self.admission_reserved += 1
+                owned = True
+                self.status.update(busy=True, phase="spilling parked conversations",
+                                   started=time.time(), first_token=None,
+                                   prompt_tokens=None, generated=None, max_tokens=None)
+            result = self.engine.spill_parked()
+            with self.status_lock:
+                self.last_explicit_spill = {**result, "at": time.time()}
+            return {"ok": 200, "partial": 200, "busy": 409, "refused": 409, "failed": 507}[result["status"]], result
+        finally:
+            if owned:
+                with self.admission_changed:
+                    self.status["busy"] = False
+                    self.last_request_at = time.time()
+                    self.admission_reserved -= 1
+                    self.admission_changed.notify_all()
+            self.fifo.release()
+
     def slot_action(self, slot: str, action: str, filename) -> tuple[int, dict]:
         """llama-server's POST /slots/{id}?action=save|restore {"filename": ...}: the conversation the engine holds,
         to or from a file in slot_save_path.  -> (HTTP status, body)."""
@@ -6688,6 +6794,8 @@ class Service:
         images = self.has_vision()
         return {
             "service": "strata", "model": self.model,
+            "explicit_spill": {"supported": bool(self.loaded() and getattr(self.engine, "can_spill_parked", False)),
+                               "last": getattr(self, "last_explicit_spill", None)},
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
@@ -9655,6 +9763,17 @@ def make_handler(svc: Service):
                             svc.fifo.release()
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
+                    return
+                if path == "/v1/conversation-cache/spill":
+                    if not svc.api_key:
+                        self._json(403, {"error": {"message": "explicit spill requires configured API authentication"}})
+                        return
+                    if not self._own_page("parked conversations can be spilled"):
+                        return
+                    if req or urlsplit(self.path).query:
+                        raise ValueError("explicit spill accepts only an empty JSON object and no query")
+                    code, body = svc.spill_parked()
+                    self._json(code, body)
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):

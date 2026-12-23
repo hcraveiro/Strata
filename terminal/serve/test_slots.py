@@ -135,6 +135,43 @@ class Slots(unittest.TestCase):
             with e:
                 return e.code, json.loads(e.read())
 
+    def test_explicit_spill_endpoint(self):
+        self.svc.api_key = "spill-test-key"
+        self.addCleanup(setattr, self.svc, "api_key", None)
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        path = "/v1/conversation-cache/spill"
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer spill-test-key"}
+        self.assertEqual(self.post(path, {})[0], 401)
+        self.assertEqual(self.post(path, {"path": "x"}, headers)[0], 400)
+        self.assertEqual(self.post(path, {}, {**headers, "Origin": "http://evil.example.com"})[0], 403)
+        self.assertEqual(self.engine.proc.sent, [])
+        self.svc.fifo.acquire()
+        try:
+            self.assertEqual(self.post(path, {}, headers)[0], 409)
+        finally:
+            self.svc.fifo.release()
+        self.engine.script = ["SWAIT spill_join 60\n", "SESSION 0 100\n",
+                              "SESSION 100 100\n", "SESSION 0 20\n",
+                              "SESSION 20 20\n", "SPILL_DONE 2 1 1 80 100 0 0 capacity\n"]
+        status, body = self.post(path, {}, headers)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["status"], "partial")
+        self.assertEqual(body["logical_bytes_removed"], 80)
+        self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
+        self.assertEqual(self.svc.admission_reserved, 0)
+        self.assertFalse(self.svc.status["busy"])
+        self.assertEqual(self.svc.last_explicit_spill["transferred"], 1)
+
+    def test_explicit_spill_bad_protocol_ends_engine(self):
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        self.engine.script = ["SESSION 0 100\n", "SESSION 101 100\n"]
+        from serve.server import EngineDied
+        with self.assertRaises(EngineDied):
+            self.engine.spill_parked()
+        self.assertTrue(self.engine.ended and self.engine.proc.killed)
+
     def test_hy4_flash_refuses_session_files_without_touching_the_engine(self):
         self.svc.model_arch = "hy4-flash"
         self.addCleanup(setattr, self.svc, "model_arch", None)
