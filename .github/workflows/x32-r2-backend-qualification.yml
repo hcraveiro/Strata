@@ -107,35 +107,27 @@ jobs:
               subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--nm", "", str(binary)], env=env, check=True, timeout=600)
               subprocess.run([sys.executable, str(root/"tools"/"check_no_mmq.py"), "--nm", "", "--cuobjdump", str(obj), "--tool-timeout", "600", str(binary)], env=env, check=True, timeout=660)
               print("CUDA Windows SM86 compile/link PASS (no GPU execution)",flush=True)
-              # Retain only public-source binary and a path-free provenance manifest.
+              # Keep the qualified candidate inside the dedicated runner's protected
+              # directory. No public artifact action, archive, or runtime data.
               import json
-              stage=pathlib.Path(os.environ["RUNNER_TEMP"])/("x32-r2-cuda13-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
-              stage.mkdir(exist_ok=False)
-              shutil.copyfile(binary,stage/"strata.exe")
-              with (stage/"strata.exe").open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
-              with binary.open("rb") as f: assert digest==hashlib.file_digest(f,"sha256").hexdigest()
-              manifest={"source_sha":os.environ["SOURCE_SHA"],"workflow_sha":os.environ["GITHUB_SHA"],"run_id":os.environ["GITHUB_RUN_ID"],"run_attempt":os.environ["GITHUB_RUN_ATTEMPT"],"backend":"cuda","toolkit":"13.0.88","architecture":"sm86","file":"strata.exe","sha256":digest,"bytes":binary.stat().st_size,"qualification":"compile-only"}
-              (stage/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n",encoding="utf-8")
-              print("Candidate artifact SHA256",digest,flush=True)
+              runner_root=pathlib.Path(r"C:\github-actions-runner\strata")
+              stage=runner_root/"qualification-artifacts"/("x32-r2-cuda13-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
+              assert runner_root.is_dir()
+              stage.mkdir(parents=True,exist_ok=False)
+              try:
+                  shutil.copyfile(binary,stage/"strata.exe")
+                  with (stage/"strata.exe").open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
+                  with binary.open("rb") as f: assert digest==hashlib.file_digest(f,"sha256").hexdigest()
+                  manifest={"source_sha":os.environ["SOURCE_SHA"],"workflow_sha":os.environ["GITHUB_SHA"],"run_id":os.environ["GITHUB_RUN_ID"],"run_attempt":os.environ["GITHUB_RUN_ATTEMPT"],"backend":"cuda","toolkit":"13.0.88","architecture":"sm86","file":"strata.exe","sha256":digest,"bytes":binary.stat().st_size,"qualification":"compile-only"}
+                  (stage/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n",encoding="utf-8")
+              except BaseException:
+                  shutil.rmtree(stage)
+                  raise
+              print("Candidate retained locally SHA256",digest,flush=True)
           finally:
               shutil.rmtree(scratch)
           '@ | & $python -I -
           exit $LASTEXITCODE
-      - name: Upload public-source candidate only
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: x32-r2-windows-cuda13-sm86-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/x32-r2-cuda13-${{ github.run_id }}-${{ github.run_attempt }}/strata.exe
-            ${{ runner.temp }}/x32-r2-cuda13-${{ github.run_id }}-${{ github.run_attempt }}/manifest.json
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-      - name: Clean candidate staging
-        if: always()
-        run: |
-          $stage = Join-Path $env:RUNNER_TEMP 'x32-r2-cuda13-${{ github.run_id }}-${{ github.run_attempt }}'
-          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop }
       - name: Clean build scratch
         if: always()
         run: |
@@ -244,22 +236,15 @@ jobs:
           $scratch = Join-Path $env:RUNNER_TEMP 'strata-cuda-win-${{ github.run_id }}-${{ github.run_attempt }}'
           if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
 
-  linux_cuda:
+  linux_cuda12:
     needs: windows_cuda12
-    name: CUDA ${{ matrix.cuda }}
+    name: Linux CUDA 12.9 SM86
     runs-on: [self-hosted, linux, x64, strata]
     if: ${{ !cancelled() && github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' }}
     timeout-minutes: 120
     container:
-      image: nvidia/cuda@${{ matrix.digest }}
+      image: nvidia/cuda@sha256:020bc241a628776338f4d4053fed4c38f6f7f3d7eb5919fecb8de313bb8ba47c
       options: --init
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - { cuda: '12.9', digest: 'sha256:020bc241a628776338f4d4053fed4c38f6f7f3d7eb5919fecb8de313bb8ba47c', archs: '86-real', sm60: 'OFF' }
-          - { cuda: '13.0', digest: 'sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6', archs: '86-real', sm60: 'OFF' }
     steps:
       - name: Tools
         run: |
@@ -303,7 +288,82 @@ jobs:
           df -h "$RUNNER_TEMP"
           free -m
           nvcc --version
-          nvcc --version | grep -F 'release ${{ matrix.cuda }},'
+          nvcc --version | grep -F 'release 12.9,'
+          scratch=$(mktemp -d "$RUNNER_TEMP/strata-cuda.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          export TMPDIR="$scratch/tmp"
+          mkdir -p "$TMPDIR"
+          cmake -S engine --preset cuda-compile -B "$scratch/build" \
+            -DCMAKE_CUDA_ARCHITECTURES=86-real -DSTRATA_EXPERIMENTAL_SM60=OFF
+          cmake --build "$scratch/build" --target strata -j 1
+          binary="$scratch/build/strata"
+          test -s "$binary"
+          test -x "$binary"
+          sha256sum "$binary"
+          cuobjdump --list-elf "$binary" > "$scratch/elf.txt"
+          grep -m 5 'sm_86' "$scratch/elf.txt"
+          readelf -d "$binary" > "$scratch/dynamic.txt"
+          if grep -Ei 'NEEDED.*(ggml|mmq)' "$scratch/dynamic.txt"; then
+            echo "Unexpected ggml/MMQ dependency"; exit 1
+          fi
+          python3 tools/check_no_ggml.py --sources
+          python3 tools/check_no_ggml.py --nm "$(command -v nm)" "$binary"
+          python3 tools/check_no_mmq.py --nm "$(command -v nm)" --cuobjdump "$(command -v cuobjdump)" --tool-timeout 600 "$binary"
+          echo "CUDA SM86 compile/link PASS (no GPU execution)"
+
+  linux_cuda13:
+    needs: linux_cuda12
+    name: Linux CUDA 13.0 SM86
+    runs-on: [self-hosted, linux, x64, strata]
+    if: ${{ !cancelled() && github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' }}
+    timeout-minutes: 120
+    container:
+      image: nvidia/cuda@sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6
+      options: --init
+    steps:
+      - name: Tools
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build python3 binutils
+          cmake --version | head -1
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Compile and verify SM86
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          free -m
+          nvcc --version
+          nvcc --version | grep -F 'release 13.0,'
           scratch=$(mktemp -d "$RUNNER_TEMP/strata-cuda.XXXXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
           export TMPDIR="$scratch/tmp"
@@ -327,7 +387,7 @@ jobs:
           echo "CUDA SM86 compile/link PASS (no GPU execution)"
 
   linux_hip:
-    needs: linux_cuda
+    needs: linux_cuda13
     name: HIP ROCm 7.2
     runs-on: [self-hosted, linux, x64, strata]
     if: ${{ !cancelled() && github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' }}
