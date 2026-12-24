@@ -1,0 +1,222 @@
+name: X32 R2 Linux CUDA residual cleanroom (fork self-hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '1'
+  CTEST_PARALLEL_LEVEL: '2'
+  SOURCE_SHA: '47f90f06be914ff36f2454688f7ceac85bffd262'
+
+jobs:
+  linux_cuda12:
+    name: Linux CUDA 12.9 SM86
+    runs-on: [self-hosted, linux, x64, strata]
+    if: ${{ github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' }}
+    timeout-minutes: 120
+    container:
+      image: nvidia/cuda@sha256:020bc241a628776338f4d4053fed4c38f6f7f3d7eb5919fecb8de313bb8ba47c
+      options: --init
+    steps:
+      - name: Tools
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build python3 binutils
+          cmake --version | head -1
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Compile and verify SM86
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          free -m
+          nvcc --version
+          nvcc --version | grep -F 'release 12.9,'
+          scratch=$(mktemp -d "$RUNNER_TEMP/strata-cuda.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          export TMPDIR="$scratch/tmp"
+          mkdir -p "$TMPDIR"
+          cmake -S engine --preset cuda-compile -B "$scratch/build" \
+            -DCMAKE_CUDA_ARCHITECTURES=86-real -DSTRATA_EXPERIMENTAL_SM60=OFF
+          cmake --build "$scratch/build" --target strata -j 1
+          binary="$scratch/build/strata"
+          test -s "$binary"
+          test -x "$binary"
+          sha256sum "$binary"
+          cuobjdump --list-elf "$binary" > "$scratch/elf.txt"
+          grep -m 5 'sm_86' "$scratch/elf.txt"
+          readelf -d "$binary" > "$scratch/dynamic.txt"
+          if grep -Ei 'NEEDED.*(ggml|mmq)' "$scratch/dynamic.txt"; then
+            echo "Unexpected ggml/MMQ dependency"; exit 1
+          fi
+          python3 tools/check_no_ggml.py --sources
+          python3 tools/check_no_ggml.py --nm "$(command -v nm)" "$binary"
+          # check_no_mmq.py only reads Function lines from SASS. Stream the full
+          # disassembly and pass every function line to the unchanged checker,
+          # avoiding multi-GiB Python capture on the 6 GiB CI VM.
+          export X32_REAL_CUOBJDUMP="$(command -v cuobjdump)"
+          export X32_CUDA_BINARY="$binary"
+          test -x "$X32_REAL_CUOBJDUMP"
+          wrapper="$scratch/cuobjdump-functions"
+          cat > "$wrapper" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          [[ $# -eq 2 && "$1" == '-sass' && "$2" == "$X32_CUDA_BINARY" ]] || { echo 'Unexpected disassembly arguments' >&2; exit 2; }
+          names=$(mktemp "$TMPDIR/x32-sass-names.XXXXXXXX")
+          errors=$(mktemp "$TMPDIR/x32-sass-errors.XXXXXXXX")
+          trap 'rm -f -- "$names" "$errors"' EXIT
+          if ! timeout --kill-after=10s 540s "$X32_REAL_CUOBJDUMP" "$@" 2>"$errors" | LC_ALL=C awk '/^[[:space:]]*Function : [^[:space:]]/ { print }' > "$names"; then
+            echo 'Device disassembly failed; no partial result accepted' >&2
+            exit 1
+          fi
+          if [[ ! -s "$names" ]]; then
+            echo 'Device disassembly returned no function names' >&2
+            exit 1
+          fi
+          cat "$names"
+          SH
+          chmod 700 "$wrapper"
+          bash -n "$wrapper"
+          free -m
+          python3 tools/check_no_mmq.py --nm "$(command -v nm)" --cuobjdump "$wrapper" --tool-timeout 600 "$binary"
+          free -m
+          echo "CUDA SM86 compile/link PASS (no GPU execution)"
+
+  linux_cuda13:
+    needs: linux_cuda12
+    name: Linux CUDA 13.0 SM86
+    runs-on: [self-hosted, linux, x64, strata]
+    if: ${{ !cancelled() && github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' }}
+    timeout-minutes: 120
+    container:
+      image: nvidia/cuda@sha256:5dc1bca23d05bd37b011be68ec470c03b403a5da07ec3a86e41af9470e9d0cc6
+      options: --init
+    steps:
+      - name: Tools
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build python3 binutils
+          cmake --version | head -1
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Compile and verify SM86
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          free -m
+          nvcc --version
+          nvcc --version | grep -F 'release 13.0,'
+          scratch=$(mktemp -d "$RUNNER_TEMP/strata-cuda.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          export TMPDIR="$scratch/tmp"
+          mkdir -p "$TMPDIR"
+          cmake -S engine --preset cuda-compile -B "$scratch/build" \
+            -DCMAKE_CUDA_ARCHITECTURES=86-real -DSTRATA_EXPERIMENTAL_SM60=OFF
+          cmake --build "$scratch/build" --target strata -j 1
+          binary="$scratch/build/strata"
+          test -s "$binary"
+          test -x "$binary"
+          sha256sum "$binary"
+          cuobjdump --list-elf "$binary" > "$scratch/elf.txt"
+          grep -m 5 'sm_86' "$scratch/elf.txt"
+          readelf -d "$binary" > "$scratch/dynamic.txt"
+          if grep -Ei 'NEEDED.*(ggml|mmq)' "$scratch/dynamic.txt"; then
+            echo "Unexpected ggml/MMQ dependency"; exit 1
+          fi
+          python3 tools/check_no_ggml.py --sources
+          python3 tools/check_no_ggml.py --nm "$(command -v nm)" "$binary"
+          # check_no_mmq.py only reads Function lines from SASS. Stream the full
+          # disassembly and pass every function line to the unchanged checker,
+          # avoiding multi-GiB Python capture on the 6 GiB CI VM.
+          export X32_REAL_CUOBJDUMP="$(command -v cuobjdump)"
+          export X32_CUDA_BINARY="$binary"
+          test -x "$X32_REAL_CUOBJDUMP"
+          wrapper="$scratch/cuobjdump-functions"
+          cat > "$wrapper" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          [[ $# -eq 2 && "$1" == '-sass' && "$2" == "$X32_CUDA_BINARY" ]] || { echo 'Unexpected disassembly arguments' >&2; exit 2; }
+          names=$(mktemp "$TMPDIR/x32-sass-names.XXXXXXXX")
+          errors=$(mktemp "$TMPDIR/x32-sass-errors.XXXXXXXX")
+          trap 'rm -f -- "$names" "$errors"' EXIT
+          if ! timeout --kill-after=10s 540s "$X32_REAL_CUOBJDUMP" "$@" 2>"$errors" | LC_ALL=C awk '/^[[:space:]]*Function : [^[:space:]]/ { print }' > "$names"; then
+            echo 'Device disassembly failed; no partial result accepted' >&2
+            exit 1
+          fi
+          if [[ ! -s "$names" ]]; then
+            echo 'Device disassembly returned no function names' >&2
+            exit 1
+          fi
+          cat "$names"
+          SH
+          chmod 700 "$wrapper"
+          bash -n "$wrapper"
+          free -m
+          python3 tools/check_no_mmq.py --nm "$(command -v nm)" --cuobjdump "$wrapper" --tool-timeout 600 "$binary"
+          free -m
+          echo "CUDA SM86 compile/link PASS (no GPU execution)"
