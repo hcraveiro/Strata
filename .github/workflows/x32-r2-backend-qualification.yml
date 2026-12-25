@@ -1,4 +1,4 @@
-name: X32 R2 GPU backend compilation (fork self-hosted)
+name: X32 upstream integration GPU backend compilation (fork self-hosted)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: '47f90f06be914ff36f2454688f7ceac85bffd262'
+  SOURCE_SHA: '4e2745ae5f5ac455772e051527c7a876639094bc'
 
 jobs:
   windows_cuda13:
@@ -237,10 +237,9 @@ jobs:
           if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
 
   linux_cuda12:
-    needs: windows_cuda12
     name: Linux CUDA 12.9 SM86
     runs-on: [self-hosted, linux, x64, strata]
-    if: ${{ !cancelled() && github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' }}
+    if: ${{ github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' }}
     timeout-minutes: 120
     container:
       image: nvidia/cuda@sha256:020bc241a628776338f4d4053fed4c38f6f7f3d7eb5919fecb8de313bb8ba47c
@@ -308,7 +307,35 @@ jobs:
           fi
           python3 tools/check_no_ggml.py --sources
           python3 tools/check_no_ggml.py --nm "$(command -v nm)" "$binary"
-          python3 tools/check_no_mmq.py --nm "$(command -v nm)" --cuobjdump "$(command -v cuobjdump)" --tool-timeout 600 "$binary"
+          # check_no_mmq.py only reads Function lines from SASS. Stream the full
+          # disassembly and pass every function line to the unchanged checker,
+          # avoiding multi-GiB Python capture on the 6 GiB CI VM.
+          export X32_REAL_CUOBJDUMP="$(command -v cuobjdump)"
+          export X32_CUDA_BINARY="$binary"
+          test -x "$X32_REAL_CUOBJDUMP"
+          wrapper="$scratch/cuobjdump-functions"
+          cat > "$wrapper" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          [[ $# -eq 2 && "$1" == '-sass' && "$2" == "$X32_CUDA_BINARY" ]] || { echo 'Unexpected disassembly arguments' >&2; exit 2; }
+          names=$(mktemp "$TMPDIR/x32-sass-names.XXXXXXXX")
+          errors=$(mktemp "$TMPDIR/x32-sass-errors.XXXXXXXX")
+          trap 'rm -f -- "$names" "$errors"' EXIT
+          if ! timeout --kill-after=10s 540s "$X32_REAL_CUOBJDUMP" "$@" 2>"$errors" | LC_ALL=C awk '/^[[:space:]]*Function : [^[:space:]]/ { print }' > "$names"; then
+            echo 'Device disassembly failed; no partial result accepted' >&2
+            exit 1
+          fi
+          if [[ ! -s "$names" ]]; then
+            echo 'Device disassembly returned no function names' >&2
+            exit 1
+          fi
+          cat "$names"
+          SH
+          chmod 700 "$wrapper"
+          bash -n "$wrapper"
+          free -m
+          python3 tools/check_no_mmq.py --nm "$(command -v nm)" --cuobjdump "$wrapper" --tool-timeout 600 "$binary"
+          free -m
           echo "CUDA SM86 compile/link PASS (no GPU execution)"
 
   linux_cuda13:
@@ -383,7 +410,35 @@ jobs:
           fi
           python3 tools/check_no_ggml.py --sources
           python3 tools/check_no_ggml.py --nm "$(command -v nm)" "$binary"
-          python3 tools/check_no_mmq.py --nm "$(command -v nm)" --cuobjdump "$(command -v cuobjdump)" --tool-timeout 600 "$binary"
+          # check_no_mmq.py only reads Function lines from SASS. Stream the full
+          # disassembly and pass every function line to the unchanged checker,
+          # avoiding multi-GiB Python capture on the 6 GiB CI VM.
+          export X32_REAL_CUOBJDUMP="$(command -v cuobjdump)"
+          export X32_CUDA_BINARY="$binary"
+          test -x "$X32_REAL_CUOBJDUMP"
+          wrapper="$scratch/cuobjdump-functions"
+          cat > "$wrapper" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          [[ $# -eq 2 && "$1" == '-sass' && "$2" == "$X32_CUDA_BINARY" ]] || { echo 'Unexpected disassembly arguments' >&2; exit 2; }
+          names=$(mktemp "$TMPDIR/x32-sass-names.XXXXXXXX")
+          errors=$(mktemp "$TMPDIR/x32-sass-errors.XXXXXXXX")
+          trap 'rm -f -- "$names" "$errors"' EXIT
+          if ! timeout --kill-after=10s 540s "$X32_REAL_CUOBJDUMP" "$@" 2>"$errors" | LC_ALL=C awk '/^[[:space:]]*Function : [^[:space:]]/ { print }' > "$names"; then
+            echo 'Device disassembly failed; no partial result accepted' >&2
+            exit 1
+          fi
+          if [[ ! -s "$names" ]]; then
+            echo 'Device disassembly returned no function names' >&2
+            exit 1
+          fi
+          cat "$names"
+          SH
+          chmod 700 "$wrapper"
+          bash -n "$wrapper"
+          free -m
+          python3 tools/check_no_mmq.py --nm "$(command -v nm)" --cuobjdump "$wrapper" --tool-timeout 600 "$binary"
+          free -m
           echo "CUDA SM86 compile/link PASS (no GPU execution)"
 
   linux_hip:
@@ -460,7 +515,6 @@ jobs:
           python3 tools/check_no_ggml.py --nm "$(command -v nm)" "$binary"
           python3 tools/check_no_mmq.py --nm "$(command -v nm)" --cuobjdump "" "$binary"
           echo "HIP compile/link PASS (no GPU execution)"
-
 
   linux_sycl:
     needs: linux_hip
@@ -544,3 +598,135 @@ jobs:
           python3 tools/check_no_ggml.py --nm "$(command -v nm)" "$binary"
           python3 tools/check_no_mmq.py --nm "$(command -v nm)" --cuobjdump "" "$binary"
           echo "SYCL compile/link PASS (no GPU execution)"
+
+  windows_cuda13_q4_lite:
+    name: Windows CUDA 13.0 SM86 Q4 Lite
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Validate native account and filesystem isolation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator membership detected' }
+          if (($identity.Name -split '\\')[-1] -ne 'strata-runner') { throw 'Unexpected runner account' }
+          $denied = $false
+          try {
+              Get-ChildItem -LiteralPath 'C:\github-actions-runner\ois' -ErrorAction Stop | Out-Null
+          } catch [System.UnauthorizedAccessException] {
+              $denied = $true
+          }
+          if (-not $denied) { throw 'OIS directory readable or denial not established' }
+      - name: Validate requested SHA
+        run: |
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid source SHA' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) { throw 'Source SHA mismatch' }
+      - name: Compile and verify SM86 and Q4 Lite
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
+          @'
+          import hashlib, os, pathlib, re, runpy, shutil, subprocess, sys
+          root=pathlib.Path.cwd()
+          scratch=pathlib.Path(os.environ["RUNNER_TEMP"])/("strata-cuda-win-q4-lite-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
+          scratch.mkdir(exist_ok=False)
+          try:
+              cuda=pathlib.Path(os.environ["ProgramFiles"])/"NVIDIA GPU Computing Toolkit"/"CUDA"/"v13.0"
+              nvcc=cuda/"bin"/"nvcc.exe"
+              obj=cuda/"bin"/"cuobjdump.exe"
+              assert nvcc.is_file() and obj.is_file()
+              version=subprocess.check_output([str(nvcc),"--version"],text=True,timeout=30)
+              print(version,flush=True)
+              assert "release 13.0, V13.0.88" in version
+              check=runpy.run_path(str(root/"tools"/"check"))
+              ctx=check["Scratch"](str(scratch/"check"),True)
+              env,why=check["msvc_env"](ctx.env())
+              assert not why,why
+              env={k.upper():v for k,v in env.items()}
+              env["CUDA_PATH"]=str(cuda)
+              env["PATH"]=str(cuda/"bin")+os.pathsep+env["PATH"]
+              env["TMP"]=env["TEMP"]=env["TMPDIR"]=str(scratch/"tmp")
+              (scratch/"tmp").mkdir()
+              for name in ("cl","cmake","ninja","dumpbin"):
+                  assert shutil.which(name,path=env["PATH"]),name
+              print("FREE_DISK_GIB",round(shutil.disk_usage(scratch).free/2**30,2),flush=True)
+              assert shutil.disk_usage(scratch).free>=15*2**30
+              build=scratch/"build"
+              def run(label,cmd,limit):
+                  log=scratch/(label+".log")
+                  rc,secs=check["run_cmd"](cmd,str(root),env,limit,str(log))
+                  print(label,"exit",rc,"seconds",round(secs,1),flush=True)
+                  for line in log.read_text(encoding="utf-8",errors="replace").splitlines()[-100:]:
+                      print(line.encode("ascii","backslashreplace").decode("ascii"),flush=True)
+                  if rc!=0: raise SystemExit(1)
+              run("configure",["cmake","-S","engine","--preset","cuda-compile","-B",str(build),"-DCMAKE_CUDA_ARCHITECTURES=86-real","-DSTRATA_GEOMETRY=q4_lite","-DSTRATA_EXPERIMENTAL_SM60=OFF","-DCMAKE_CUDA_COMPILER="+nvcc.as_posix(),"-DCUDAToolkit_ROOT="+cuda.as_posix()],600)
+              cache=(build/"CMakeCache.txt").read_text(encoding="utf-8",errors="strict")
+              assert re.search(r"(?m)^STRATA_GEOMETRY:STRING=q4_lite$",cache), "Wrong model geometry"
+              assert re.search(r"(?m)^STRATA_GEOMETRY_FILE:FILEPATH=$",cache), "Unexpected external geometry override"
+              header=root/"engine"/"include"/"strata"/"core"/"geometries"/"q4_lite.hpp"
+              selected=build/"strata_geometry"/"strata"/"core"/"geometry_selected.hpp"
+              match=re.search(r'#include "([^"]+)"',selected.read_text(encoding="utf-8"))
+              assert match and pathlib.Path(match.group(1)).resolve()==header.resolve(), "Wrong selected geometry header"
+              geometry=header.read_text(encoding="utf-8")
+              for field,value in {"n_embd":2048,"n_layers":40,"n_ff":512,"n_expert":256,"n_expert_used":8}.items():
+                  assert re.search(r"\bg\."+field+r"\s*=\s*"+str(value)+r"\s*;",geometry), field
+              header_sha=hashlib.sha256(header.read_bytes()).hexdigest()
+              ninja=(build/"build.ninja").read_text(encoding="utf-8",errors="replace")
+              assert "strata_geometry" in ninja and "STRATA_WITH_LOOP=1" in ninja and "STRATA_Q4_OPT=1" in ninja, "Q4 Lite compilation contract missing"
+              print("MODEL_GEOMETRY=q4_lite hidden=2048 ff=512 layers=40 experts=256 top_k=8 header_sha256="+header_sha,flush=True)
+              run("build",["cmake","--build",str(build),"--target","strata","-j","1"],5400)
+              binary=build/"strata.exe"
+              assert binary.is_file() and binary.stat().st_size>0
+              with binary.open("rb") as f: print("SHA256",hashlib.file_digest(f,"sha256").hexdigest(),flush=True)
+              elf=subprocess.check_output([str(obj),"--list-elf",str(binary)],env=env,text=True,errors="replace",timeout=120)
+              matches=[line for line in elf.splitlines() if "sm_86" in line]
+              assert matches,"SM86 cubin missing"
+              print("\n".join(matches[:5]),flush=True)
+              dumpbin=shutil.which("dumpbin",path=env["PATH"])
+              assert dumpbin and pathlib.Path(dumpbin).is_file()
+              deps=subprocess.check_output([dumpbin,"/DEPENDENTS",str(binary)],env=env,text=True,errors="replace",timeout=120)
+              print(deps.encode("ascii","backslashreplace").decode("ascii"),flush=True)
+              assert not re.search(r"(?im)^\s*[^\r\n]*(?:ggml|mmq)[^\r\n]*\.dll\s*$",deps)
+              # Check the public candidate itself, not just its dynamic dependency list.
+              subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--sources"], env=env, check=True, timeout=300)
+              subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--nm", "", str(binary)], env=env, check=True, timeout=600)
+              subprocess.run([sys.executable, str(root/"tools"/"check_no_mmq.py"), "--nm", "", "--cuobjdump", str(obj), "--tool-timeout", "600", str(binary)], env=env, check=True, timeout=660)
+              print("CUDA Windows SM86 Q4 Lite compile/link PASS (no GPU execution)",flush=True)
+              # Keep the qualified candidate inside the dedicated runner's protected
+              # directory. No public artifact action, archive, or runtime data.
+              import json
+              runner_root=pathlib.Path(r"C:\github-actions-runner\strata")
+              stage=runner_root/"qualification-artifacts"/("x32-r2-q4-lite-cuda13-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
+              assert runner_root.is_dir()
+              stage.mkdir(parents=True,exist_ok=False)
+              try:
+                  shutil.copyfile(binary,stage/"strata.exe")
+                  with (stage/"strata.exe").open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
+                  with binary.open("rb") as f: assert digest==hashlib.file_digest(f,"sha256").hexdigest()
+                  manifest={"source_sha":os.environ["SOURCE_SHA"],"workflow_sha":os.environ["GITHUB_SHA"],"run_id":os.environ["GITHUB_RUN_ID"],"run_attempt":os.environ["GITHUB_RUN_ATTEMPT"],"backend":"cuda","toolkit":"13.0.88","architecture":"sm86","model_geometry":"q4_lite","geometry_header_sha256":header_sha,"geometry":{"hidden":2048,"ff":512,"layers":40,"experts":256,"top_k":8},"file":"strata.exe","sha256":digest,"bytes":binary.stat().st_size,"qualification":"compile-only"}
+                  (stage/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n",encoding="utf-8")
+              except BaseException:
+                  shutil.rmtree(stage)
+                  raise
+              print("Candidate retained locally SHA256",digest,flush=True)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | & $python -I -
+          exit $LASTEXITCODE
+      - name: Clean build scratch
+        if: always()
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP 'strata-cuda-win-${{ github.run_id }}-${{ github.run_attempt }}'
+          if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
