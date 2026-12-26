@@ -778,6 +778,7 @@ class ConvCacheLog:
                         r"(?:(spilled) \d+ tokens to the SSD tier \([^)]*\) in \d+\.\d ms"
                         r"|read \d+ tokens back from the SSD tier in \d+\.\d ms \(this prompt starts with \d+ of them\))"
                         r"; on SSD (\d+), (\d+) MiB")
+    SSD_EXPLICIT = re.compile(SSD_PREFIX + r"explicit spill published=(\d+); parked=(\d+) bytes=(\d+); on SSD (\d+), (\d+) MiB")
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
     # estimate's own error ("estimate").
@@ -934,6 +935,14 @@ class ConvCacheLog:
                 st["disk_on"], st["disk_cap_mib"] = True, float(m.group(1))
                 if m.group(2) is not None:
                     st["disk_files"], st["disk_mib"] = int(m.group(2)), float(m.group(3))
+                continue
+            m = self.SSD_EXPLICIT.fullmatch(line)
+            if m:
+                published, parked, ram_bytes, disk_files, disk_mib = map(int, m.groups())
+                st.update(parked=parked, bytes=ram_bytes, disk_on=True,
+                          disk_files=disk_files, disk_mib=float(disk_mib))
+                st["disk_writes"] += published
+                # Moving already parked images is neither a new park nor a restore.
                 continue
             m = self.SSD_IO.fullmatch(line)
             if m:

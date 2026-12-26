@@ -27065,6 +27065,15 @@ int main(int argc, char** argv) {
                     const std::string reason = result.error.empty() ? "ok" :
                         result.cleanup_failed ? "rollback_incomplete" :
                         result.error == "explicit spill: insufficient SSD capacity" ? "capacity" : "transfer_failed";
+                    // The monitor reads the native log, not SPILL_DONE. Publish the
+                    // actual cache gauges before reporting completion, including partial
+                    // outcomes. A durable SSD copy also counts if RAM release failed.
+                    std::fprintf(stderr, "strata serve: conversation cache: explicit spill published=%zu; "
+                                         "parked=%zu bytes=%zu; on SSD %zu, %llu MiB\n",
+                                 result.transferred + size_t(result.release_failed),
+                                 conversations.size(), conversations.bytes(), spill.size(),
+                                 (unsigned long long) (spill.bytes() >> 20));
+                    std::fflush(stderr);
                     // Counts and bytes remain available after partial success.
                     std::printf("SPILL_DONE %zu %zu %zu %llu %llu %d %d %s\n",
                                 result.candidates, result.transferred, result.remaining,
