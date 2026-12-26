@@ -1,0 +1,356 @@
+name: X32-TEL-01 telemetry regression and Q4 Lite candidate (fork self-hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '1'
+  CTEST_PARALLEL_LEVEL: '2'
+  SOURCE_SHA: 'ef811d1c0dfded278be7622b2070e044a2a69676'
+
+jobs:
+  linux:
+    name: Linux / X32 relevant checks
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    container:
+      image: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+      options: --init
+    timeout-minutes: 40
+    steps:
+      - name: Container tools
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Isolated Python environment
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-0"
+          echo "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-0/bin" >> "$GITHUB_PATH"
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Explicit spill, session API and telemetry tests
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, runpy, shutil, sys, tempfile, xml.etree.ElementTree as ET
+          root=pathlib.Path.cwd()
+          check=runpy.run_path(str(root/"tools"/"check"))
+          scratch=pathlib.Path(tempfile.mkdtemp(prefix="strata-r7-",dir=os.environ["RUNNER_TEMP"]))
+          try:
+              ctx=check["Scratch"](str(scratch),True)
+              targets=["terminal/serve/test_slots.py","terminal/serve/test_session_save_retry.py","terminal/serve/test_explicit_spill_telemetry.py","terminal/serve/test_cache_log_clear.py","terminal/serve/test_conv_cache_ink_log.py"]
+              report=scratch/"result.xml"
+              log=scratch/"result.log"
+              cmd=[sys.executable,"-m","pytest","-q","-p","no:cacheprovider","-o","junit_family=xunit2","-o","faulthandler_timeout=0","--tb=short","--junitxml="+str(report),*[str(root/p) for p in targets]]
+              rc,secs=check["run_cmd"](cmd,str(root/"terminal"),ctx.env(),240,str(log))
+              print("PYTHON EXIT",rc,"seconds",round(secs,1),flush=True)
+              if not report.is_file(): sys.exit(1)
+              cases=list(ET.parse(report).iter("testcase"))
+              bad=[c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+              skipped=[c for c in cases if c.find("skipped") is not None]
+              for c in cases:
+                  print("CASE",c.get("classname"),c.get("name"),"FAIL" if c in bad else "SKIP" if c in skipped else "PASS",flush=True)
+              required=["test_explicit_spill_endpoint","test_explicit_spill_result_requires_completed_file_pair","test_explicit_spill_errors_are_redacted_and_classified","test_explicit_spill_bad_protocol_ends_engine","test_explicit_spill_disconnect_retains_fifo_and_recoverable_result","test_explicit_spill_reordered_file_kind_rejected","test_explicit_spill_concurrent_operation_id","test_explicit_spill_rollback_incomplete_is_terminal","test_explicit_spill_inconsistent_terminal_counts_rejected","test_explicit_spill_refreshes_gauges_and_counts_publications_once","test_partial_spill_and_retained_ram_use_absolute_gauges","test_durable_copy_counts_even_if_ram_release_is_refused","test_noop_updates_gauges_without_changing_counters","test_only_complete_exact_lines_are_counted","test_new_engine_start_does_not_replay_previous_spill_counts","test_metrics_reflect_spill_without_inference"]
+              covered=all(any(c.get("name")==n and c not in bad and c not in skipped for c in cases) for n in required)
+              print("SUMMARY",len(cases),"failures",len(bad),"skips",len(skipped),"required coverage",covered,flush=True)
+              allowed=all(os.name=="nt" and c.get("name")=="test_restore_of_a_link_reaches_the_engine_which_decides" for c in skipped)
+              for c in bad:
+                  f=c.find("failure")
+                  if f is None: f=c.find("error")
+                  print("FAILURE",c.get("name"),(f.text or "")[-4000:].encode("ascii","backslashreplace").decode("ascii"),flush=True)
+              sys.exit(0 if rc==0 and covered and not bad and allowed else 1)
+          finally:
+              shutil.rmtree(scratch)
+          PY
+      - name: Clean Python environment
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-0"
+  windows:
+    name: Windows / X32 relevant checks
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    defaults:
+      run:
+        shell: powershell
+    timeout-minutes: 40
+    steps:
+      - name: Validate requested SHA
+        shell: powershell
+        run: |
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') {
+              throw 'Expected a full lowercase commit SHA'
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: powershell
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) {
+              throw 'Checked-out SHA does not match request'
+          }
+      - name: Copy protected Python distribution
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none'
+          $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-0'
+          if (Test-Path -LiteralPath $target) { throw 'Unexpected existing runtime directory' }
+          if (-not (Test-Path -LiteralPath (Join-Path $source 'python.exe') -PathType Leaf)) { throw 'Provisioned Python missing' }
+          New-Item -ItemType Directory -Path $target | Out-Null
+          robocopy $source $target /E /COPY:DAT /DCOPY:DAT /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { throw "Python copy failed: $LASTEXITCODE" }
+          $exe = Join-Path $target 'python.exe'
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $source 'python.exe') -Algorithm SHA256).Hash) { throw 'Interpreter hash mismatch' }
+          $env:PYTHONNOUSERSITE = '1'
+          Remove-Item Env:PYTHONHOME,Env:PYTHONPATH -ErrorAction SilentlyContinue
+          & $exe -I -c "import sys, pathlib, os; p=pathlib.Path(sys.executable).resolve().parent; assert sys.version_info[:3]==(3,12,10); assert pathlib.Path(sys.prefix).resolve()==p; assert sys.prefix==sys.base_prefix; assert pathlib.Path(sys._base_executable).resolve()==pathlib.Path(sys.executable).resolve(); print('Standalone runtime:',p)"
+          if ($LASTEXITCODE -ne 0) { throw 'Copied runtime is not standalone' }
+          $site = & $exe -I -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot locate isolated site-packages' }
+          $site = [IO.Path]::GetFullPath($site)
+          $expectedSite = Join-Path $target 'Lib\site-packages'
+          if ($site -ine $expectedSite) { throw "Unexpected site-packages: $site" }
+          & $exe -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --target $site -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          $target | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          (Join-Path $target 'Scripts') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "STRATA_CI_PYTHON=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          'PYTHONNOUSERSITE=1' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Verify standalone interpreter and child imports
+        run: |
+          @'
+          import os, sys, pathlib, subprocess, json
+          import pytest, jinja2, numpy
+          exe = pathlib.Path(os.environ["STRATA_CI_PYTHON"]).resolve()
+          root = exe.parent
+          assert pathlib.Path(sys.executable).resolve() == exe
+          assert sys.prefix == sys.base_prefix
+          for m in (pytest, jinja2, numpy):
+              assert pathlib.Path(m.__file__).resolve().is_relative_to(root), m.__file__
+          code = "import os,sys,json,jinja2,numpy; print(json.dumps(dict(pid=os.getpid(),ppid=os.getppid(),exe=sys.executable,prefix=sys.prefix,jinja=jinja2.__file__,numpy=numpy.__file__)),flush=True)"
+          env = dict(os.environ, PYTHONPATH=str(pathlib.Path.cwd()/"terminal"))
+          p = subprocess.Popen([sys.executable,"-c",code],env=env,stdout=subprocess.PIPE,text=True)
+          output,_ = p.communicate(timeout=30)
+          assert p.returncode == 0
+          data=json.loads(output)
+          assert data["pid"] == p.pid and data["ppid"] == os.getpid(), data
+          assert pathlib.Path(data["prefix"]).resolve() == root
+          for key in ("jinja","numpy"):
+              assert pathlib.Path(data[key]).resolve().is_relative_to(root), data
+          print("PASS: direct child PID, isolated imports after PYTHONPATH replacement")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Explicit spill, session API and telemetry tests
+        shell: powershell
+        run: |
+          @'
+          import json, os, pathlib, runpy, shutil, sys, tempfile, xml.etree.ElementTree as ET
+          root=pathlib.Path.cwd()
+          check=runpy.run_path(str(root/"tools"/"check"))
+          scratch=pathlib.Path(tempfile.mkdtemp(prefix="strata-r7-",dir=os.environ["RUNNER_TEMP"]))
+          try:
+              ctx=check["Scratch"](str(scratch),True)
+              targets=["terminal/serve/test_slots.py","terminal/serve/test_session_save_retry.py","terminal/serve/test_explicit_spill_telemetry.py","terminal/serve/test_cache_log_clear.py","terminal/serve/test_conv_cache_ink_log.py"]
+              report=scratch/"result.xml"
+              log=scratch/"result.log"
+              cmd=[sys.executable,"-m","pytest","-q","-p","no:cacheprovider","-o","junit_family=xunit2","-o","faulthandler_timeout=0","--tb=short","--junitxml="+str(report),*[str(root/p) for p in targets]]
+              rc,secs=check["run_cmd"](cmd,str(root/"terminal"),ctx.env(),240,str(log))
+              print("PYTHON EXIT",rc,"seconds",round(secs,1),flush=True)
+              if not report.is_file(): sys.exit(1)
+              cases=list(ET.parse(report).iter("testcase"))
+              bad=[c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+              skipped=[c for c in cases if c.find("skipped") is not None]
+              for c in cases:
+                  print("CASE",c.get("classname"),c.get("name"),"FAIL" if c in bad else "SKIP" if c in skipped else "PASS",flush=True)
+              required=["test_explicit_spill_endpoint","test_explicit_spill_result_requires_completed_file_pair","test_explicit_spill_errors_are_redacted_and_classified","test_explicit_spill_bad_protocol_ends_engine","test_explicit_spill_disconnect_retains_fifo_and_recoverable_result","test_explicit_spill_reordered_file_kind_rejected","test_explicit_spill_concurrent_operation_id","test_explicit_spill_rollback_incomplete_is_terminal","test_explicit_spill_inconsistent_terminal_counts_rejected","test_explicit_spill_refreshes_gauges_and_counts_publications_once","test_partial_spill_and_retained_ram_use_absolute_gauges","test_durable_copy_counts_even_if_ram_release_is_refused","test_noop_updates_gauges_without_changing_counters","test_only_complete_exact_lines_are_counted","test_new_engine_start_does_not_replay_previous_spill_counts","test_metrics_reflect_spill_without_inference"]
+              covered=all(any(c.get("name")==n and c not in bad and c not in skipped for c in cases) for n in required)
+              print("SUMMARY",len(cases),"failures",len(bad),"skips",len(skipped),"required coverage",covered,flush=True)
+              allowed=all(os.name=="nt" and c.get("name")=="test_restore_of_a_link_reaches_the_engine_which_decides" for c in skipped)
+              for c in bad:
+                  f=c.find("failure")
+                  if f is None: f=c.find("error")
+                  print("FAILURE",c.get("name"),(f.text or "")[-4000:].encode("ascii","backslashreplace").decode("ascii"),flush=True)
+              sys.exit(0 if rc==0 and covered and not bad and allowed else 1)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | python -
+          exit $LASTEXITCODE
+      - name: Clean copied Python
+        if: always()
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-0'
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }
+
+  windows_cuda13:
+    needs: [linux, windows]
+    name: Windows CUDA 13.0 SM86 Q4 Lite
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Validate native account and filesystem isolation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator membership detected' }
+          if (($identity.Name -split '\\')[-1] -ne 'strata-runner') { throw 'Unexpected runner account' }
+          $denied = $false
+          try {
+              Get-ChildItem -LiteralPath 'C:\github-actions-runner\ois' -ErrorAction Stop | Out-Null
+          } catch [System.UnauthorizedAccessException] {
+              $denied = $true
+          }
+          if (-not $denied) { throw 'OIS directory readable or denial not established' }
+      - name: Validate requested SHA
+        run: |
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid source SHA' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) { throw 'Source SHA mismatch' }
+      - name: Compile and verify SM86 and Q4 Lite
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
+          @'
+          import hashlib, os, pathlib, re, runpy, shutil, subprocess, sys
+          root=pathlib.Path.cwd()
+          scratch=pathlib.Path(os.environ["RUNNER_TEMP"])/("strata-cuda-win-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
+          scratch.mkdir(exist_ok=False)
+          try:
+              cuda=pathlib.Path(os.environ["ProgramFiles"])/"NVIDIA GPU Computing Toolkit"/"CUDA"/"v13.0"
+              nvcc=cuda/"bin"/"nvcc.exe"
+              obj=cuda/"bin"/"cuobjdump.exe"
+              assert nvcc.is_file() and obj.is_file()
+              version=subprocess.check_output([str(nvcc),"--version"],text=True,timeout=30)
+              print(version,flush=True)
+              assert "release 13.0, V13.0.88" in version
+              check=runpy.run_path(str(root/"tools"/"check"))
+              ctx=check["Scratch"](str(scratch/"check"),True)
+              env,why=check["msvc_env"](ctx.env())
+              assert not why,why
+              env={k.upper():v for k,v in env.items()}
+              env["CUDA_PATH"]=str(cuda)
+              env["PATH"]=str(cuda/"bin")+os.pathsep+env["PATH"]
+              env["TMP"]=env["TEMP"]=env["TMPDIR"]=str(scratch/"tmp")
+              (scratch/"tmp").mkdir()
+              for name in ("cl","cmake","ninja","dumpbin"):
+                  assert shutil.which(name,path=env["PATH"]),name
+              print("FREE_DISK_GIB",round(shutil.disk_usage(scratch).free/2**30,2),flush=True)
+              assert shutil.disk_usage(scratch).free>=15*2**30
+              build=scratch/"build"
+              def run(label,cmd,limit):
+                  log=scratch/(label+".log")
+                  rc,secs=check["run_cmd"](cmd,str(root),env,limit,str(log))
+                  print(label,"exit",rc,"seconds",round(secs,1),flush=True)
+                  for line in log.read_text(encoding="utf-8",errors="replace").splitlines()[-100:]:
+                      print(line.encode("ascii","backslashreplace").decode("ascii"),flush=True)
+                  if rc!=0: raise SystemExit(1)
+              run("configure",["cmake","-S","engine","--preset","cuda-compile","-B",str(build),"-DCMAKE_CUDA_ARCHITECTURES=86-real","-DSTRATA_GEOMETRY=q4_lite","-DSTRATA_EXPERIMENTAL_SM60=OFF","-DCMAKE_CUDA_COMPILER="+nvcc.as_posix(),"-DCUDAToolkit_ROOT="+cuda.as_posix()],600)
+              cache=(build/"CMakeCache.txt").read_text(encoding="utf-8",errors="strict")
+              assert re.search(r"(?m)^STRATA_GEOMETRY:STRING=q4_lite$",cache), "Wrong model geometry"
+              assert re.search(r"(?m)^STRATA_GEOMETRY_FILE:FILEPATH=$",cache), "Unexpected external geometry override"
+              header=root/"engine"/"include"/"strata"/"core"/"geometries"/"q4_lite.hpp"
+              selected=build/"strata_geometry"/"strata"/"core"/"geometry_selected.hpp"
+              match=re.search(r'#include "([^"]+)"',selected.read_text(encoding="utf-8"))
+              assert match and pathlib.Path(match.group(1)).resolve()==header.resolve(), "Wrong selected geometry header"
+              geometry=header.read_text(encoding="utf-8")
+              for field,value in {"n_embd":2048,"n_layers":40,"n_ff":512,"n_expert":256,"n_expert_used":8}.items():
+                  assert re.search(r"\bg\."+field+r"\s*=\s*"+str(value)+r"\s*;",geometry), field
+              header_sha=hashlib.sha256(header.read_bytes()).hexdigest()
+              ninja=(build/"build.ninja").read_text(encoding="utf-8",errors="replace")
+              assert "strata_geometry" in ninja and "STRATA_WITH_LOOP=1" in ninja and "STRATA_Q4_OPT=1" in ninja, "Q4 Lite compilation contract missing"
+              print("MODEL_GEOMETRY=q4_lite hidden=2048 ff=512 layers=40 experts=256 top_k=8 header_sha256="+header_sha,flush=True)
+              run("build",["cmake","--build",str(build),"--target","strata","-j","1"],5400)
+              binary=build/"strata.exe"
+              assert binary.is_file() and binary.stat().st_size>0
+              with binary.open("rb") as f: print("SHA256",hashlib.file_digest(f,"sha256").hexdigest(),flush=True)
+              elf=subprocess.check_output([str(obj),"--list-elf",str(binary)],env=env,text=True,errors="replace",timeout=120)
+              matches=[line for line in elf.splitlines() if "sm_86" in line]
+              assert matches,"SM86 cubin missing"
+              print("\n".join(matches[:5]),flush=True)
+              dumpbin=shutil.which("dumpbin",path=env["PATH"])
+              assert dumpbin and pathlib.Path(dumpbin).is_file()
+              deps=subprocess.check_output([dumpbin,"/DEPENDENTS",str(binary)],env=env,text=True,errors="replace",timeout=120)
+              print(deps.encode("ascii","backslashreplace").decode("ascii"),flush=True)
+              assert not re.search(r"(?im)^\s*[^\r\n]*(?:ggml|mmq)[^\r\n]*\.dll\s*$",deps)
+              # Check the public candidate itself, not just its dynamic dependency list.
+              subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--sources"], env=env, check=True, timeout=300)
+              subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--nm", "", str(binary)], env=env, check=True, timeout=600)
+              subprocess.run([sys.executable, str(root/"tools"/"check_no_mmq.py"), "--nm", "", "--cuobjdump", str(obj), "--tool-timeout", "600", str(binary)], env=env, check=True, timeout=660)
+              print("CUDA Windows SM86 Q4 Lite compile/link PASS (no GPU execution)",flush=True)
+              # Keep the qualified candidate inside the dedicated runner's protected
+              # directory. No public artifact action, archive, or runtime data.
+              import json
+              runner_root=pathlib.Path(r"C:\github-actions-runner\strata")
+              stage=runner_root/"qualification-artifacts"/("x32-tel-01-q4-lite-cuda13-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
+              assert runner_root.is_dir()
+              stage.mkdir(parents=True,exist_ok=False)
+              try:
+                  shutil.copyfile(binary,stage/"strata.exe")
+                  with (stage/"strata.exe").open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
+                  with binary.open("rb") as f: assert digest==hashlib.file_digest(f,"sha256").hexdigest()
+                  manifest={"source_sha":os.environ["SOURCE_SHA"],"workflow_sha":os.environ["GITHUB_SHA"],"run_id":os.environ["GITHUB_RUN_ID"],"run_attempt":os.environ["GITHUB_RUN_ATTEMPT"],"backend":"cuda","toolkit":"13.0.88","architecture":"sm86","model_geometry":"q4_lite","geometry_header_sha256":header_sha,"geometry":{"hidden":2048,"ff":512,"layers":40,"experts":256,"top_k":8},"file":"strata.exe","sha256":digest,"bytes":binary.stat().st_size,"qualification":"compile-only"}
+                  (stage/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n",encoding="utf-8")
+              except BaseException:
+                  shutil.rmtree(stage)
+                  raise
+              print("Candidate retained locally SHA256",digest,flush=True)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | & $python -I -
+          exit $LASTEXITCODE
+      - name: Clean build scratch
+        if: always()
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP 'strata-cuda-win-${{ github.run_id }}-${{ github.run_attempt }}'
+          if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
