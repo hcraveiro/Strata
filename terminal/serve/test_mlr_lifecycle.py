@@ -808,6 +808,19 @@ class R2SafetyRegressionTests(unittest.TestCase):
         self.assertTrue(c.manual_hold)
         self.assertIs(c.operation_result(op.operation_id).code, ResultCode.UNCERTAIN)
 
+    def test_physical_start_reports_before_authorization_fence_resources(self):
+        c, _ = make()
+        spawn = c.load().effects[0]
+        self.assertIs(c.spawn_started(spawn).code, ResultCode.UNCERTAIN)
+        self.assertIs(c.residency, Residency.UNKNOWN)
+        self.assertIs(c.recovery, RecoveryState.FENCED)
+
+        c, _ = loaded()
+        unload = c.unload()
+        self.assertIs(c.teardown_started(unload.effects[0]).code, ResultCode.UNCERTAIN)
+        self.assertIs(c.resource, ResourceState.UNKNOWN)
+        self.assertIs(c.recovery, RecoveryState.FENCED)
+
     def test_unexpected_physical_completion_cannot_be_ignored(self):
         c, _ = make()
         effect = c.load().effects[0]

@@ -696,6 +696,8 @@ class LifecycleCoordinator:
             mismatch = self._validate_effect(op, effect, kind="spawn", resource=None)
             if mismatch:
                 return self._stale_effect_locked(effect, mismatch, op=op)
+            if op.phase is OperationPhase.RESERVED or op.effect_phases.get("spawn") is EffectPhase.RESERVED:
+                return self._physical_conflict_locked(effect, "physical spawn reported before authorization", op=op)
             if op.phase is not OperationPhase.AUTHORIZED or op.effect_phases.get("spawn") is not EffectPhase.AUTHORIZED:
                 return self._result(ResultCode.CONFLICT, "spawn is not authorized or already started", op=op)
             op.phase = OperationPhase.PHYSICAL_STARTED
@@ -859,6 +861,8 @@ class LifecycleCoordinator:
             if mismatch:
                 return self._stale_effect_locked(effect, mismatch, op=op)
             name = effect.resource
+            if op.effect_phases.get(name) is EffectPhase.RESERVED:
+                return self._physical_conflict_locked(effect, "physical teardown reported before authorization", op=op)
             if op.effect_phases.get(name) is not EffectPhase.AUTHORIZED:
                 return self._result(ResultCode.CONFLICT, "teardown is not authorized or already started", op=op)
             op.effect_phases[name] = EffectPhase.PHYSICAL_STARTED
