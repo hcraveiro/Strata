@@ -381,6 +381,31 @@ class InvocationRecoveryTests(unittest.TestCase):
         self.assertIs(self.reconcile_unloaded(c, recovery_token=seal, quiescence_proven=True).code,
                       ResultCode.REFUSED)
 
+    def test_concurrent_recovery_has_exactly_one_owner(self):
+        c = self.make()
+        barrier = Barrier(3, timeout=5)
+        owners = []
+        failures = []
+        lock = Lock()
+        def recover():
+            barrier.wait()
+            try:
+                value = c.begin_effect_recovery()
+                with lock:
+                    owners.append(value)
+            except RuntimeError as error:
+                with lock:
+                    failures.append(error)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(recover) for _ in range(2)]
+            barrier.wait()
+            for future in futures:
+                future.result(timeout=5)
+        self.assertEqual(len(owners), 1)
+        self.assertEqual(len(failures), 1)
+        with self.assertRaises(RuntimeError):
+            c.seal_effect_recovery(object())
+
     def test_pre_authorization_invocation_blocks_sealing(self):
         from terminal.serve.lifecycle import ResultCode
         c = self.make()
