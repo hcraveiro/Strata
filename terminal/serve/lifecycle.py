@@ -7,6 +7,7 @@ results with the matching operation and generation identifiers.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from threading import RLock
@@ -168,7 +169,9 @@ class LifecycleCoordinator:
         self.tickets: dict[str, Ticket] = {}
         self._sequence = 0
         self._next_operation = 1
-        self._completed_effects: set[tuple[str, int, str, str | None]] = set()
+        self._completed_effects: deque[tuple[str, int, str, str | None]] = deque(
+            maxlen=limits.max_tickets + limits.max_in_flight
+        )
         self._check()
 
     @property
@@ -422,7 +425,7 @@ class LifecycleCoordinator:
                 return self._result(ResultCode.STALE, "generation mismatch fenced resources", op=op)
             if op.phase != "spawn_emitted":
                 return self._result(ResultCode.CONFLICT, "spawn was not authorized or already completed", op=op)
-            self._completed_effects.add(self._effect_key(effect))
+            self._completed_effects.append(self._effect_key(effect))
             if not success:
                 if resource_acquired:
                     self.residency = Residency.UNKNOWN
@@ -591,7 +594,7 @@ class LifecycleCoordinator:
             if op.kind not in ("unload", "lock_drain_unload") or effect.resource not in op.pending_resources:
                 return self._result(ResultCode.CONFLICT, "unexpected or duplicate teardown completion", op=op)
             op.pending_resources.remove(effect.resource)
-            self._completed_effects.add(self._effect_key(effect))
+            self._completed_effects.append(self._effect_key(effect))
             if not success or not resource_released:
                 op.failures.append(effect.resource)
                 self.residency = Residency.UNKNOWN
