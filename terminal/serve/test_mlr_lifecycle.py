@@ -1,4 +1,4 @@
-"""Deterministic R0/R1 regression tests for the inactive MLR coordinator."""
+"""Deterministic R0/R1/R2 regression tests for the inactive MLR coordinator."""
 
 from threading import Barrier, Thread
 import unittest
@@ -17,6 +17,7 @@ from terminal.serve.lifecycle import (
     ResultCode,
     ServiceAvailability,
     TicketState,
+    TerminalTicketEvidence,
 )
 
 
@@ -64,6 +65,18 @@ def finish_teardown(coordinator, result, *, success=True, released=True):
     for effect in result.effects:
         final = coordinator.teardown_complete(effect, success=success, resource_released=released)
     return final
+
+
+def complete_ticket(coordinator, ticket_id, **kwargs):
+    # Existing non-stale scenarios act on the currently accepted attempt.
+    attempt = coordinator.tickets[ticket_id]
+    return coordinator.complete_ticket(ticket_id, execution_id=attempt.execution_id,
+                                       physical_finished=True, **kwargs)
+
+
+def cancel_ticket(coordinator, ticket_id):
+    attempt = coordinator.tickets[ticket_id]
+    return coordinator.cancel(ticket_id, execution_id=attempt.execution_id)
 
 
 class LifecycleCoordinatorTests(unittest.TestCase):
@@ -193,7 +206,7 @@ class LifecycleCoordinatorTests(unittest.TestCase):
         self.assertIs(c.operation.phase, OperationPhase.DRAINING)
         c.request("parked", 2, 30)
         self.assertIs(c.drain_progress().code, ResultCode.PENDING)
-        c.complete_ticket("active", generation=c.engine_generation, success=True)
+        complete_ticket(c, "active", generation=c.engine_generation, success=True)
         result = c.drain_progress()
         self.assertIs(result.code, ResultCode.PENDING)
         self.assertEqual({e.resource for e in result.effects}, {"engine", "vision"})
@@ -266,7 +279,7 @@ class LifecycleCoordinatorTests(unittest.TestCase):
         c.request("active-1", 1, 30)
         c.request("active-2", 1, 30)
         c.request("older", 1, 30)
-        c.complete_ticket("active-1", generation=c.engine_generation, success=True)
+        complete_ticket(c, "active-1", generation=c.engine_generation, success=True)
         c.request("newer", 1, 30)
         self.assertEqual(c.admit_next().ticket_id, "older")
 
@@ -275,8 +288,8 @@ class LifecycleCoordinatorTests(unittest.TestCase):
         c.lock()
         c.request("a", 5, 11)
         c.request("b", 4, 30)
-        self.assertIs(c.cancel("a").code, ResultCode.OK)
-        self.assertIs(c.cancel("a").code, ResultCode.NOT_FOUND)
+        self.assertIs(cancel_ticket(c, "a").code, ResultCode.OK)
+        self.assertIs(cancel_ticket(c, "a").code, ResultCode.NOT_FOUND)
         clock.advance(21)
         c.expire()
         self.assertIs(c.tickets["b"].state, TicketState.EXPIRED)
@@ -290,7 +303,7 @@ class LifecycleCoordinatorTests(unittest.TestCase):
         self.assertEqual(result.cancel_ticket_ids, ("active",))
         self.assertEqual(c.in_flight, 1)
         self.assertIs(c.tickets["active"].state, TicketState.ADMITTED)
-        c.complete_ticket("active", generation=c.engine_generation, success=False, cancelled=True)
+        complete_ticket(c, "active", generation=c.engine_generation, success=False, cancelled=True)
         self.assertEqual(c.in_flight, 0)
         self.assertIs(c.tickets["active"].state, TicketState.CANCELLED)
 
@@ -300,7 +313,7 @@ class LifecycleCoordinatorTests(unittest.TestCase):
         c.request("a", 1, 30)
         c.unlock()
         operation_id = c.operation.operation_id
-        c.cancel("a")
+        cancel_ticket(c, "a")
         self.assertIs(c.cancel_before_effect(operation_id).code, ResultCode.STALE)
         self.assertIs(c.operation_result(operation_id).code, ResultCode.OK)
         self.assertIs(c.residency, Residency.UNLOADED)
@@ -343,7 +356,7 @@ class LifecycleCoordinatorTests(unittest.TestCase):
         c, _ = make()
         effect = c.request("demand", 1, 50).effects[0]
         self.assertIs(c.authorize_spawn(effect).code, ResultCode.PENDING)
-        self.assertIs(c.cancel("demand").code, ResultCode.OK)
+        self.assertIs(cancel_ticket(c, "demand").code, ResultCode.OK)
         self.assertIs(c.cancel_before_effect(effect.operation_id).code, ResultCode.CONFLICT)
         self.assertIs(c.operation.phase, OperationPhase.AUTHORIZED)
         self.assertIs(c.resource, ResourceState.ACQUIRING)
@@ -367,12 +380,14 @@ class LifecycleCoordinatorTests(unittest.TestCase):
         effect = c.load().effects[0]
         malformed = Effect("teardown", effect.operation_id, effect.generation, effect.ticket_ids, None)
         self.assertIs(c.authorize_spawn(malformed).code, ResultCode.STALE)
-        self.assertIs(c.residency, Residency.UNKNOWN)
+        self.assertIs(c.residency, Residency.LOADING)
+        self.assertIs(c.authorize_spawn(effect).code, ResultCode.PENDING)
         c2, _ = loaded()
         teardown = c2.unload()
         wrong = Effect("teardown", teardown.operation_id, c2.engine_generation, (), "draft")
         self.assertIs(c2.authorize_teardown(wrong).code, ResultCode.STALE)
-        self.assertIs(c2.recovery, RecoveryState.FENCED)
+        self.assertIs(c2.recovery, RecoveryState.RECONCILED)
+        self.assertIs(c2.authorize_teardown(teardown.effects[0]).code, ResultCode.PENDING)
         c3, _ = make()
         spawn = c3.load().effects[0]
         wrong_kind = Effect("teardown", spawn.operation_id, spawn.generation, spawn.ticket_ids, None)
@@ -488,10 +503,16 @@ class LifecycleCoordinatorTests(unittest.TestCase):
                                   resource=ResourceState.OWNED, recovery=RecoveryState.RECONCILED,
                                   engine_generation=0).code, ResultCode.REFUSED)
         self.assertIs(c.tickets["active"].state, TicketState.ADMITTED)
+        evidence = TerminalTicketEvidence("active", c.tickets["active"].execution_id, 0,
+                                          TicketState.UNCERTAIN, True)
         self.assertIs(c.reconcile(manual_hold=False, residency=Residency.LOADED,
                                   resource=ResourceState.OWNED, recovery=RecoveryState.RECONCILED,
-                                  engine_generation=0,
-                                  terminal_tickets=(("active", TicketState.UNCERTAIN),)).code, ResultCode.OK)
+                                  engine_generation=0, terminal_tickets=(evidence,)).code, ResultCode.REFUSED)
+        self.assertEqual(c.in_flight, 1)
+        self.assertIs(c.reconcile(manual_hold=False, residency=Residency.LOADED,
+                                  resource=ResourceState.OWNED, recovery=RecoveryState.RECONCILED,
+                                  engine_generation=0, quiescence_proven=True,
+                                  terminal_tickets=(evidence,)).code, ResultCode.OK)
         self.assertIs(c.tickets["active"].state, TicketState.UNCERTAIN)
 
     def test_generation_regression_is_rejected(self):
@@ -628,11 +649,11 @@ class LifecycleCoordinatorTests(unittest.TestCase):
             mode = index % 3
             if mode == 0:
                 c.request(ticket_id, 1, clock.now + 5)
-                c.complete_ticket(ticket_id, generation=c.engine_generation, success=True)
+                complete_ticket(c, ticket_id, generation=c.engine_generation, success=True)
             elif mode == 1:
                 c.lock()
                 c.request(ticket_id, 1, clock.now + 5)
-                c.cancel(ticket_id)
+                cancel_ticket(c, ticket_id)
                 c.unlock()
             else:
                 c.lock()
@@ -652,7 +673,7 @@ class LifecycleCoordinatorTests(unittest.TestCase):
         for i in range(20):
             ticket_id = f"t-{i}"
             c.request(ticket_id, 1, 100)
-            c.cancel(ticket_id)
+            cancel_ticket(c, ticket_id)
         state = c.snapshot()
         self.assertEqual(state["active_tickets"], 0)
         self.assertLessEqual(state["ticket_receipts"], 4)
@@ -670,17 +691,329 @@ class LifecycleCoordinatorTests(unittest.TestCase):
         for deadline in (float("nan"), float("inf"), float("-inf")):
             self.assertIs(c.request(f"deadline-{deadline}", 1, deadline).code, ResultCode.REFUSED)
 
-    def test_no_automatic_replay_and_legacy_source_preserved(self):
+    def test_no_automatic_replay(self):
         c, _ = make()
         effect = c.request("queued", 1, 30).effects[0]
         start_spawn(c, effect)
         c.spawn_complete(effect, success=False, resource_acquired=False)
         self.assertIs(c.tickets["queued"].state, TicketState.QUEUED)
         self.assertIsNone(c.operation)
+
+    def test_legacy_source_preserved(self):
         from pathlib import Path
         source = Path(__file__).with_name("server.py").read_text(encoding="utf-8")
         self.assertNotIn("LifecycleCoordinator", source)
         self.assertNotIn("mlr_lifecycle", source)
+
+
+class R2SafetyRegressionTests(unittest.TestCase):
+    def test_evicted_attempt_cannot_complete_or_cancel_reused_correlation_id(self):
+        c = LifecycleCoordinator(limits=Limits(4, 20, 1, 1, 4), clock=Clock(),
+                                 residency=Residency.LOADED, resource=ResourceState.OWNED)
+        first = c.request("a", 1, 50)
+        self.assertIs(first.code, ResultCode.OK)
+        self.assertEqual(first.ticket_generation, 0)
+        self.assertIs(c.complete_ticket("a", execution_id=first.execution_id, generation=first.ticket_generation,
+                                        physical_finished=True, success=True).code, ResultCode.OK)
+        other = c.request("b", 1, 50)
+        c.complete_ticket("b", execution_id=other.execution_id, generation=0,
+                          physical_finished=True, success=True)
+        second = c.request("a", 1, 50)
+        self.assertIs(second.code, ResultCode.OK)
+        self.assertNotEqual(first.execution_id, second.execution_id)
+        self.assertIs(c.cancel("a", execution_id=first.execution_id).code, ResultCode.STALE)
+        self.assertIs(c.complete_ticket("a", execution_id=first.execution_id, generation=0,
+                                        physical_finished=True, success=True).code, ResultCode.STALE)
+        self.assertEqual(c.in_flight, 1)
+        self.assertFalse(c.tickets["a"].cancel_requested)
+        self.assertIs(c.lock_drain_unload().code, ResultCode.PENDING)
+        self.assertEqual(c.drain_progress().effects, ())
+        c.complete_ticket("a", execution_id=second.execution_id, generation=0,
+                          physical_finished=True, success=True)
+        self.assertEqual(len(c.drain_progress().effects), 2)
+
+    def test_coordinator_incarnations_fence_effects_and_attempts(self):
+        old, _ = make()
+        new, _ = make()
+        old_effect = old.load().effects[0]
+        new_effect = new.load().effects[0]
+        self.assertNotEqual(old_effect.operation_id, new_effect.operation_id)
+        self.assertIs(new.authorize_spawn(old_effect).code, ResultCode.STALE)
+        self.assertIs(new.authorize_spawn(new_effect).code, ResultCode.PENDING)
+        self.assertIs(new.spawn_complete(old_effect, success=True, resource_acquired=True).code,
+                      ResultCode.STALE)
+        self.assertIs(new.residency, Residency.UNKNOWN)
+        old, _ = loaded()
+        new, _ = loaded()
+        previous = old.request("same", 1, 50)
+        current = new.request("same", 1, 50)
+        self.assertNotEqual(previous.execution_id, current.execution_id)
+        self.assertIs(new.complete_ticket("same", execution_id=previous.execution_id, generation=0,
+                                          physical_finished=True, success=True).code, ResultCode.STALE)
+        self.assertEqual(new.in_flight, 1)
+
+    def test_stale_evidence_survives_reserved_load_or_teardown_timeout(self):
+        for create, method in ((make, "load"), (loaded, "unload")):
+            with self.subTest(method=method):
+                c, _ = create()
+                operation = getattr(c, method)()
+                stale = Effect("spawn", "old-operation", 0)
+                self.assertIs(c.spawn_complete(stale, success=True, resource_acquired=True).code,
+                              ResultCode.STALE)
+                result = c.operation_timeout(operation.operation_id)
+                self.assertIs(result.code, ResultCode.UNCERTAIN)
+                self.assertEqual(result.operation_id, operation.operation_id)
+                self.assertIs(c.residency, Residency.UNKNOWN)
+                self.assertIs(c.resource, ResourceState.UNKNOWN)
+                self.assertIs(c.recovery, RecoveryState.FENCED)
+                self.assertIs(c.unload().code, ResultCode.UNCERTAIN)
+                self.assertIs(c.lock_drain_unload().code, ResultCode.REFUSED)
+
+    def test_matching_failed_spawn_cannot_erase_independent_stale_evidence(self):
+        c, _ = make()
+        effect = c.load().effects[0]
+        start_spawn(c, effect)
+        c.spawn_complete(Effect("spawn", "stale", 0), success=True, resource_acquired=True)
+        result = c.spawn_complete(effect, success=False, resource_acquired=False)
+        self.assertIs(result.code, ResultCode.UNCERTAIN)
+        self.assertIs(c.resource, ResourceState.UNKNOWN)
+        self.assertIs(c.recovery, RecoveryState.FENCED)
+        self.assertIs(c.unload().code, ResultCode.UNCERTAIN)
+
+    def test_contradictory_spawn_outcomes_are_uncertain(self):
+        for success, acquired in ((True, False), (False, True)):
+            with self.subTest(success=success, acquired=acquired):
+                c, _ = make()
+                effect = c.load().effects[0]
+                start_spawn(c, effect)
+                self.assertIs(c.spawn_complete(effect, success=success, resource_acquired=acquired).code,
+                              ResultCode.UNCERTAIN)
+                self.assertIs(c.residency, Residency.UNKNOWN)
+
+    def test_active_teardown_contradiction_survives_small_receipt_window(self):
+        c = LifecycleCoordinator(limits=Limits(4, 20, 1, 1, 1), clock=Clock(),
+                                 residency=Residency.LOADED, resource=ResourceState.OWNED)
+        op = c.lock_drain_unload()
+        start_teardown(c, op)
+        engine, vision = op.effects
+        self.assertIs(c.teardown_complete(engine, success=True, resource_released=True).code,
+                      ResultCode.PENDING)
+        self.assertIs(c.teardown_complete(engine, success=True, resource_released=True).code,
+                      ResultCode.CONFLICT)
+        self.assertIs(c.teardown_complete(engine, success=False, resource_released=False).code,
+                      ResultCode.UNCERTAIN)
+        self.assertIs(c.teardown_complete(vision, success=True, resource_released=True).code,
+                      ResultCode.UNCERTAIN)
+        self.assertIs(c.resource, ResourceState.UNKNOWN)
+        self.assertTrue(c.manual_hold)
+        self.assertIs(c.operation_result(op.operation_id).code, ResultCode.UNCERTAIN)
+
+    def test_unexpected_physical_completion_cannot_be_ignored(self):
+        c, _ = make()
+        effect = c.load().effects[0]
+        self.assertIs(c.spawn_complete(effect, success=True, resource_acquired=True).code,
+                      ResultCode.UNCERTAIN)
+        self.assertIs(c.residency, Residency.UNKNOWN)
+        self.assertIs(c.authorize_spawn(effect).code, ResultCode.UNCERTAIN)
+        c, _ = loaded()
+        op = c.unload()
+        engine, vision = op.effects
+        c.authorize_teardown(engine)
+        self.assertIs(c.teardown_complete(engine, success=True, resource_released=True).code,
+                      ResultCode.UNCERTAIN)
+        self.assertIs(c.authorize_teardown(vision).code, ResultCode.UNCERTAIN)
+        self.assertIs(c.operation_timeout(op.operation_id).code, ResultCode.UNCERTAIN)
+        self.assertIs(c.resource, ResourceState.UNKNOWN)
+
+    def test_uncertain_physical_work_retains_capacity_and_requires_proof(self):
+        c, _ = loaded()
+        attempt = c.request("active", 1, 50)
+        self.assertIs(c.complete_ticket("active", execution_id=attempt.execution_id, generation=0,
+                                        physical_finished=False, success=False, uncertain=True).code,
+                      ResultCode.UNCERTAIN)
+        self.assertEqual(c.in_flight, 1)
+        self.assertIs(c.lock_drain_unload().code, ResultCode.REFUSED)
+        evidence = TerminalTicketEvidence("active", attempt.execution_id, 0, TicketState.UNCERTAIN, False)
+        snapshot = dict(manual_hold=True, residency=Residency.UNLOADED, resource=ResourceState.NOT_OWNED,
+                        recovery=RecoveryState.RECONCILED, engine_generation=1, quiescence_proven=True)
+        self.assertIs(c.reconcile(**snapshot, terminal_tickets=(evidence,)).code, ResultCode.REFUSED)
+        self.assertEqual(c.in_flight, 1)
+        evidence = TerminalTicketEvidence("active", attempt.execution_id, 0, TicketState.UNCERTAIN, True)
+        self.assertIs(c.reconcile(**snapshot, terminal_tickets=(evidence,)).code, ResultCode.OK)
+        self.assertEqual(c.in_flight, 0)
+        self.assertIs(c.tickets["active"].state, TicketState.UNCERTAIN)
+        self.assertTrue(c.manual_hold)
+
+    def test_generation_mismatch_does_not_remove_admitted_work(self):
+        c, _ = loaded()
+        attempt = c.request("active", 1, 50)
+        self.assertIs(c.complete_ticket("active", execution_id=attempt.execution_id, generation=1,
+                                        physical_finished=True, success=True).code, ResultCode.STALE)
+        self.assertEqual(c.in_flight, 1)
+        self.assertIs(c.recovery, RecoveryState.FENCED)
+        self.assertEqual(c.pending_cancellations(), (("active", attempt.execution_id),))
+        self.assertIs(c.complete_ticket("active", execution_id=attempt.execution_id, generation=0,
+                                        physical_finished=True, success=False, uncertain=True).code,
+                      ResultCode.OK)
+        self.assertEqual(c.in_flight, 0)
+        self.assertIs(c.resource, ResourceState.UNKNOWN)
+
+    def test_reconciliation_rejects_conflicting_evidence_atomically(self):
+        c, _ = make()
+        effect = c.load().effects[0]
+        c.authorize_spawn(effect)
+        before = c.snapshot()
+        kwargs = dict(manual_hold=False, residency=Residency.UNLOADED, resource=ResourceState.NOT_OWNED,
+                      recovery=RecoveryState.RECONCILED, engine_generation=1, quiescence_proven=True)
+        conflicting = (EffectReceipt(effect, False, False), EffectReceipt(effect, True, True))
+        self.assertIs(c.reconcile(**kwargs, resolved_effects=conflicting).code, ResultCode.REFUSED)
+        self.assertEqual(c.snapshot(), before)
+        self.assertIs(c.reconcile(**kwargs, resolved_effects=(conflicting[0],)).code, ResultCode.OK)
+
+    def test_reconciliation_cannot_clear_hold_or_accept_stale_ticket_identity(self):
+        c, _ = loaded()
+        attempt = c.request("active", 1, 50)
+        c.lock()
+        args = dict(manual_hold=False, residency=Residency.LOADED, resource=ResourceState.OWNED,
+                    recovery=RecoveryState.RECONCILED, engine_generation=0, quiescence_proven=True)
+        wrong = TerminalTicketEvidence("active", "old-attempt", 0, TicketState.COMPLETED, True)
+        self.assertIs(c.reconcile(**args, terminal_tickets=(wrong,)).code, ResultCode.REFUSED)
+        self.assertEqual(c.in_flight, 1)
+        correct = TerminalTicketEvidence("active", attempt.execution_id, 0, TicketState.COMPLETED, True)
+        self.assertIs(c.reconcile(**args, terminal_tickets=(correct, correct)).code, ResultCode.REFUSED)
+        self.assertIs(c.reconcile(**args, terminal_tickets=(correct,)).code, ResultCode.OK)
+        self.assertTrue(c.manual_hold)
+        self.assertIs(c.admission, Admission.CLOSED)
+        self.assertIs(c.unlock().code, ResultCode.OK)
+        self.assertFalse(c.manual_hold)
+
+    def test_cancellation_intent_survives_discarded_transition_results(self):
+        c, clock = loaded()
+        attempt = c.request("active", 1, 11)
+        clock.advance(2)
+        c.set_fences(fence=Fence(thermal_ok=False))
+        expected = (("active", attempt.execution_id),)
+        self.assertEqual(c.pending_cancellations(), expected)
+        self.assertEqual(c.expire().cancellations, expected)
+        self.assertEqual(c.lock().cancellations, expected)
+        self.assertEqual(c.in_flight, 1)
+        result = c.complete_ticket("active", execution_id=attempt.execution_id, generation=0,
+                                   physical_finished=True, success=False, cancelled=True)
+        self.assertEqual(result.cancellations, ())
+        self.assertEqual(c.pending_cancellations(), ())
+
+    def test_admission_projection_on_teardown_timeout_and_reconcile(self):
+        c, _ = loaded()
+        op = c.unload()
+        c.set_fences(fence=Fence(preflight_ok=False))
+        self.assertIs(c.operation_timeout(op.operation_id).code, ResultCode.FAILED)
+        self.assertIs(c.admission, Admission.CLOSED)
+        op = c.unload()
+        c.request("parked", 1, 50)
+        self.assertIs(finish_teardown(c, op).code, ResultCode.OK)
+        self.assertIs(c.admission, Admission.CLOSED)
+        self.assertIsNone(c.operation)
+        reconciled = c.reconcile(manual_hold=False, residency=Residency.UNLOADED,
+                                 resource=ResourceState.NOT_OWNED, recovery=RecoveryState.RECONCILED,
+                                 engine_generation=c.engine_generation)
+        self.assertEqual(reconciled.effects, ())
+        self.assertIs(c.admission, Admission.CLOSED)
+        self.assertEqual(len(c.set_fences(fence=Fence()).effects), 1)
+
+    def test_lock_between_authorization_and_physical_report_keeps_admission_closed(self):
+        c, _ = make()
+        effect = c.load().effects[0]
+        self.assertIs(c.authorize_spawn(effect).code, ResultCode.PENDING)
+        c.lock()
+        c.set_fences(fence=Fence(thermal_ok=False))
+        self.assertIs(c.authorize_spawn(effect).code, ResultCode.CONFLICT)
+        self.assertIs(c.spawn_started(effect).code, ResultCode.PENDING)
+        self.assertIs(c.spawn_complete(effect, success=True, resource_acquired=True).code, ResultCode.OK)
+        self.assertIs(c.admission, Admission.CLOSED)
+        self.assertEqual(c.unlock().effects, ())
+        self.assertIs(c.admission, Admission.CLOSED)
+        c.set_fences(fence=Fence())
+        self.assertIs(c.admission, Admission.OPEN)
+
+    def test_cancelled_reservation_late_authorization_is_not_physical_evidence(self):
+        c, _ = make()
+        request = c.request("a", 1, 50)
+        old = request.effects[0]
+        c.cancel("a", execution_id=request.execution_id)
+        new = c.load().effects[0]
+        self.assertIs(c.authorize_spawn(old).code, ResultCode.STALE)
+        self.assertIs(c.authorize_spawn(new).code, ResultCode.PENDING)
+        self.assertIs(c.resource, ResourceState.ACQUIRING)
+
+    def test_concurrent_admission_and_combined_hold_preserves_admitted_work(self):
+        for _ in range(12):
+            c, _ = loaded()
+            barrier = Barrier(3, timeout=5)
+            results = {}
+            def admit():
+                barrier.wait()
+                results["request"] = c.request("active", 1, 50)
+            def hold():
+                barrier.wait()
+                results["hold"] = c.lock_drain_unload()
+            threads = [Thread(target=admit), Thread(target=hold)]
+            for thread in threads:
+                thread.start()
+            barrier.wait()
+            for thread in threads:
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            self.assertTrue(c.manual_hold)
+            self.assertIs(c.admission, Admission.CLOSED)
+            if results["request"].code is ResultCode.OK:
+                self.assertEqual(c.in_flight, 1)
+                self.assertEqual(results["hold"].effects, ())
+                self.assertIs(c.operation.phase, OperationPhase.DRAINING)
+            else:
+                self.assertIs(results["request"].code, ResultCode.PENDING)
+                self.assertEqual(c.in_flight, 0)
+                self.assertEqual(len(results["hold"].effects), 2)
+
+    def test_concurrent_timeout_and_spawn_completion_cannot_claim_false_release(self):
+        for _ in range(12):
+            c, _ = make()
+            effect = c.load().effects[0]
+            start_spawn(c, effect)
+            barrier = Barrier(3, timeout=5)
+            results = {}
+            def timeout():
+                barrier.wait()
+                results["timeout"] = c.operation_timeout(effect.operation_id)
+            def complete():
+                barrier.wait()
+                results["completion"] = c.spawn_complete(effect, success=True, resource_acquired=True)
+            threads = [Thread(target=timeout), Thread(target=complete)]
+            for thread in threads:
+                thread.start()
+            barrier.wait()
+            for thread in threads:
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            if results["timeout"].code is ResultCode.UNCERTAIN:
+                self.assertIs(c.resource, ResourceState.UNKNOWN)
+                self.assertIs(results["completion"].code, ResultCode.STALE)
+            else:
+                self.assertIs(results["timeout"].code, ResultCode.STALE)
+                self.assertIs(results["completion"].code, ResultCode.OK)
+                self.assertIs(c.resource, ResourceState.OWNED)
+            self.assertIsNone(c.operation)
+
+    def test_invalid_snapshot_and_oversized_deadline_are_refused(self):
+        c, _ = make()
+        before = c.snapshot()
+        self.assertIs(c.request("large", 1, 10**400).code, ResultCode.REFUSED)
+        self.assertIs(c.request("x" * 257, 1, 50).code, ResultCode.REFUSED)
+        self.assertIs(c.reconcile(manual_hold=False, residency=Residency.LOADED,
+                                  resource=ResourceState.NOT_OWNED, recovery=RecoveryState.RECONCILED,
+                                  engine_generation=0).code, ResultCode.REFUSED)
+        self.assertEqual(c.snapshot(), before)
+        with self.assertRaises(ValueError):
+            Fence(thermal_ok=1)
 
 
 if __name__ == "__main__":

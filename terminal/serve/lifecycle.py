@@ -13,6 +13,7 @@ from enum import Enum
 import math
 from threading import RLock
 from typing import Callable
+from uuid import uuid4
 
 
 class ServiceAvailability(Enum):
@@ -95,14 +96,19 @@ class Fence:
     thermal_ok: bool = True
     preflight_ok: bool = True
 
+    def __post_init__(self) -> None:
+        if type(self.thermal_ok) is not bool or type(self.preflight_ok) is not bool:
+            raise ValueError("fences require boolean evidence")
+
 
 @dataclass(frozen=True)
 class Limits:
     """Explicit queue and receipt bounds; none are production defaults.
 
     A ticket ID conflicts while active or present in the terminal receipt window.
-    After receipt eviction it may be reused; this in-memory model does not promise
-    exactly-once identity across eviction or process restart.
+    After receipt eviction it may be reused, but the coordinator assigns a new
+    execution ID. Client correlation IDs never authorize completion or cancellation.
+    No durable exactly-once guarantee is made across eviction or process restart.
     """
 
     max_tickets: int
@@ -113,7 +119,7 @@ class Limits:
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
 
 
@@ -123,13 +129,27 @@ class Ticket:
     size_bytes: int
     deadline: float
     sequence: int
+    execution_id: str
     state: TicketState = TicketState.QUEUED
     generation: int | None = None
     cancel_requested: bool = False
 
 
 @dataclass(frozen=True)
+class TerminalTicketEvidence:
+    """An exact attempt with verified physical completion, not just a logical result."""
+
+    ticket_id: str
+    execution_id: str
+    generation: int
+    state: TicketState
+    physical_finished: bool
+
+
+@dataclass(frozen=True)
 class Effect:
+    """Reservation identity; ticket_ids contains execution IDs, not client IDs."""
+
     kind: str
     operation_id: str
     generation: int
@@ -139,6 +159,8 @@ class Effect:
 
 @dataclass(frozen=True)
 class EffectReceipt:
+    """Physical evidence: the resource flag means acquisition for spawn, release for teardown."""
+
     effect: Effect
     success: bool
     resource_released: bool | None
@@ -152,7 +174,10 @@ class Result:
     ticket_id: str | None = None
     operation_id: str | None = None
     follow_up_operation_id: str | None = None
-    cancel_ticket_ids: tuple[str, ...] = ()
+    cancel_ticket_ids: tuple[str, ...] = ()  # Correlation hints, not execution authority.
+    execution_id: str | None = None
+    cancellations: tuple[tuple[str, str], ...] = ()
+    ticket_generation: int | None = None
 
 
 @dataclass
@@ -167,7 +192,6 @@ class Operation:
     effect_phases: dict[str, EffectPhase] = field(default_factory=dict)
     receipts: dict[str, EffectReceipt] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
-    crossed_hold: bool = False
 
 
 class LifecycleCoordinator:
@@ -175,8 +199,14 @@ class LifecycleCoordinator:
 
     ``clock`` must be a pure, fast monotonic read; it is the only injected callable
     invoked while the state lock is held. Returned effects are reservations only.
-    A caller must win the corresponding one-shot authorization transition before
-    it may start physical work.
+    Authorization is the one-shot commitment to physical work. The executor must
+    consume that grant at most once, immediately before dispatch; *_started is
+    a report, not a second grant. An intervening hold/fence blocks new grants and
+    admission, not already committed work. Reconciliation must quiesce both
+    outstanding grants and physical work, not merely observe absent processes.
+    No OS spawn is made atomic by this lock. Public state is observation-only;
+    integrations must use methods and returned identities, not mutate attributes.
+    Cancellation intents are level-triggered until a verified terminal result.
     """
 
     def __init__(
@@ -186,21 +216,25 @@ class LifecycleCoordinator:
         clock: Callable[[], float],
         service: ServiceAvailability = ServiceAvailability.READY,
         residency: Residency = Residency.UNLOADED,
-        admission: Admission = Admission.OPEN,
         manual_hold: bool = False,
         resource: ResourceState = ResourceState.NOT_OWNED,
         recovery: RecoveryState = RecoveryState.RECONCILED,
         fence: Fence = Fence(),
         engine_generation: int = 0,
     ) -> None:
-        if isinstance(engine_generation, bool) or not isinstance(engine_generation, int) or engine_generation < 0:
+        if type(engine_generation) is not int or engine_generation < 0:
             raise ValueError("engine_generation must be a non-negative integer")
+        if (type(manual_hold) is not bool or not isinstance(service, ServiceAvailability)
+                or not isinstance(recovery, RecoveryState) or not isinstance(fence, Fence)
+                or not self._stable_pair(residency, resource)):
+            raise ValueError("initial snapshot is invalid")
+        self._incarnation = uuid4().hex
         self.limits = limits
         self._clock = clock
         self._lock = RLock()
         self.service = service
         self.residency = residency
-        self.admission = admission
+        self.admission = Admission.CLOSED
         self.manual_hold = manual_hold
         self.resource = resource
         self.recovery = recovery
@@ -215,7 +249,14 @@ class LifecycleCoordinator:
         self._unresolved_overflow = False
         self._sequence = 0
         self._next_operation = 1
+        if residency is Residency.UNKNOWN:
+            self.recovery = RecoveryState.FENCED
+        self._project_admission_locked()
         self._check()
+
+    @property
+    def incarnation(self) -> str:
+        return self._incarnation
 
     @property
     def tickets(self) -> dict[str, Ticket]:
@@ -252,6 +293,7 @@ class LifecycleCoordinator:
     def snapshot(self) -> dict:
         with self._lock:
             return {
+                "incarnation": self.incarnation,
                 "service": self.service,
                 "residency": self.residency,
                 "admission": self.admission,
@@ -272,22 +314,22 @@ class LifecycleCoordinator:
             }
 
     def _new_operation(self, kind: str, phase: OperationPhase, *, explicit: bool = False) -> Operation:
-        op_id = f"mlr-{self._next_operation}"
+        op_id = f"{self.incarnation}:op:{self._next_operation}"
         self._next_operation += 1
         op = Operation(op_id, kind, self.engine_generation, phase, explicit=explicit)
         self.operation = op
         return op
 
-    @staticmethod
-    def _valid_effect(effect: Effect) -> bool:
+    def _valid_effect(self, effect: Effect) -> bool:
         return (
             isinstance(effect, Effect)
-            and isinstance(effect.kind, str) and bool(effect.kind)
-            and isinstance(effect.operation_id, str) and bool(effect.operation_id)
+            and self._valid_id(effect.kind)
+            and self._valid_id(effect.operation_id)
             and type(effect.generation) is int and effect.generation >= 0
             and isinstance(effect.ticket_ids, tuple)
-            and all(isinstance(ticket_id, str) and ticket_id for ticket_id in effect.ticket_ids)
-            and (effect.resource is None or (isinstance(effect.resource, str) and bool(effect.resource)))
+            and len(effect.ticket_ids) <= self.limits.max_tickets
+            and all(self._valid_id(ticket_id) for ticket_id in effect.ticket_ids)
+            and (effect.resource is None or self._valid_id(effect.resource))
         )
 
     @staticmethod
@@ -296,6 +338,45 @@ class LifecycleCoordinator:
 
     def _has_unresolved_locked(self) -> bool:
         return bool(self._unresolved_effects) or self._unresolved_overflow
+
+    @staticmethod
+    def _valid_id(value: object) -> bool:
+        return isinstance(value, str) and 0 < len(value) <= 256
+
+    @staticmethod
+    def _stable_pair(residency: Residency, resource: ResourceState) -> bool:
+        return ((residency is Residency.UNLOADED and resource is ResourceState.NOT_OWNED)
+                or (residency is Residency.LOADED and resource is ResourceState.OWNED)
+                or (residency is Residency.UNKNOWN and resource is ResourceState.UNKNOWN))
+
+    def _physical_unknown_locked(self) -> bool:
+        return (self._has_unresolved_locked() or self.residency is Residency.UNKNOWN
+                or self.resource is ResourceState.UNKNOWN
+                or self.recovery in (RecoveryState.FENCED, RecoveryState.UNKNOWN))
+
+    def _mark_unknown_locked(self) -> None:
+        self.residency = Residency.UNKNOWN
+        self.resource = ResourceState.UNKNOWN
+        self.recovery = RecoveryState.FENCED
+        self.admission = Admission.CLOSED
+
+    def _permission_open_locked(self) -> bool:
+        return (not self.manual_hold and self.service is ServiceAvailability.READY
+                and self.recovery is RecoveryState.RECONCILED and not self._physical_unknown_locked()
+                and self.fence.thermal_ok and self.fence.preflight_ok)
+
+    def _project_admission_locked(self) -> None:
+        if self._physical_unknown_locked():
+            self._mark_unknown_locked()
+        safe = (self._permission_open_locked() and self.operation is None
+                and self._stable_pair(self.residency, self.resource))
+        self.admission = Admission.OPEN if safe else Admission.CLOSED
+
+    def pending_cancellations(self) -> tuple[tuple[str, str], ...]:
+        """Repeat exact attempt identities until physical completion is confirmed."""
+        with self._lock:
+            return tuple((t.ticket_id, t.execution_id) for t in self._active_tickets.values()
+                         if t.state is TicketState.ADMITTED and t.cancel_requested)
 
     def _retain_unresolved_locked(self, effect: Effect) -> None:
         if not self._valid_effect(effect):
@@ -311,12 +392,21 @@ class LifecycleCoordinator:
             self._unresolved_overflow = True
 
     def _result(self, code: ResultCode, message: str = "", *, effects=(), ticket_id=None,
-                operation_id=None, op=None, follow_up_operation_id=None, cancel_ticket_ids=()) -> Result:
+                operation_id=None, op=None, follow_up_operation_id=None, cancel_ticket_ids=(),
+                execution_id=None) -> Result:
         if op is not None:
             operation_id = op.operation_id
+        self._project_admission_locked()
         self._check()
+        ticket_generation = None
+        if ticket_id is not None and code in (ResultCode.OK, ResultCode.PENDING):
+            ticket = self._active_tickets.get(ticket_id) or self._ticket_receipts.get(ticket_id)
+            if ticket is not None and (execution_id is None or execution_id == ticket.execution_id):
+                execution_id = ticket.execution_id
+                ticket_generation = ticket.generation
         return Result(code, message, tuple(effects), ticket_id, operation_id,
-                      follow_up_operation_id, tuple(cancel_ticket_ids))
+                      follow_up_operation_id, tuple(cancel_ticket_ids), execution_id,
+                      self.pending_cancellations(), ticket_generation)
 
     def _remember_ticket(self, ticket: Ticket) -> None:
         self._active_tickets.pop(ticket.ticket_id, None)
@@ -333,21 +423,12 @@ class LifecycleCoordinator:
 
     def operation_result(self, operation_id: str) -> Result | None:
         with self._lock:
-            return self._operation_receipts.get(operation_id)
+            return self._operation_receipts.get(operation_id) if self._valid_id(operation_id) else None
 
     def _dispatch_allowed(self) -> bool:
-        return (
-            self.service is ServiceAvailability.READY
-            and self.residency is Residency.LOADED
-            and self.resource is ResourceState.OWNED
-            and self.admission is Admission.OPEN
-            and not self.manual_hold
-            and self.recovery is RecoveryState.RECONCILED
-            and not self._has_unresolved_locked()
-            and self.fence.thermal_ok
-            and self.fence.preflight_ok
-            and self.operation is None
-        )
+        return (self._permission_open_locked() and self.residency is Residency.LOADED
+                and self.resource is ResourceState.OWNED and self.admission is Admission.OPEN
+                and self.operation is None)
 
     def _valid_queued(self) -> list[Ticket]:
         now = self._clock()
@@ -374,7 +455,7 @@ class LifecycleCoordinator:
         cancel_ids = self._expire_locked()
         if self.manual_hold:
             return self._result(ResultCode.REFUSED, "manual hold is active", cancel_ticket_ids=cancel_ids)
-        if self.recovery is not RecoveryState.RECONCILED or self._has_unresolved_locked():
+        if self.recovery is not RecoveryState.RECONCILED or self._physical_unknown_locked():
             return self._result(ResultCode.REFUSED, "recovery or resource ownership is unresolved", cancel_ticket_ids=cancel_ids)
         if self.service is not ServiceAvailability.READY:
             return self._result(ResultCode.REFUSED, "service is not ready", cancel_ticket_ids=cancel_ids)
@@ -397,7 +478,7 @@ class LifecycleCoordinator:
         if not explicit and not demand:
             return self._result(ResultCode.REFUSED, "no valid queued demand", cancel_ticket_ids=cancel_ids)
         op = self._new_operation("load", OperationPhase.RESERVED, explicit=explicit)
-        op.requested = tuple(t.ticket_id for t in demand)
+        op.requested = tuple(t.execution_id for t in demand)
         effect = Effect("spawn", op.operation_id, op.generation, op.requested, None)
         op.effects["spawn"] = effect
         op.effect_phases["spawn"] = EffectPhase.RESERVED
@@ -409,15 +490,19 @@ class LifecycleCoordinator:
     def request(self, ticket_id: str, size_bytes: int, deadline: float) -> Result:
         with self._lock:
             cancel_ids = self._expire_locked()
-            if not isinstance(ticket_id, str) or not ticket_id:
-                return self._result(ResultCode.REFUSED, "ticket_id must be a non-empty string", cancel_ticket_ids=cancel_ids)
+            if not self._valid_id(ticket_id):
+                return self._result(ResultCode.REFUSED, "ticket_id must contain 1 to 256 characters", cancel_ticket_ids=cancel_ids)
             if ticket_id in self._active_tickets or ticket_id in self._ticket_receipts:
                 return self._result(ResultCode.CONFLICT, "ticket identity is active or retained", ticket_id=ticket_id,
                                     cancel_ticket_ids=cancel_ids)
-            if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes <= 0:
+            if type(size_bytes) is not int or size_bytes <= 0:
                 return self._result(ResultCode.REFUSED, "size_bytes must be a positive integer", ticket_id=ticket_id,
                                     cancel_ticket_ids=cancel_ids)
-            if isinstance(deadline, bool) or not isinstance(deadline, (float, int)) or not math.isfinite(deadline):
+            try:
+                finite_deadline = type(deadline) in (float, int) and math.isfinite(deadline)
+            except OverflowError:
+                finite_deadline = False
+            if not finite_deadline:
                 return self._result(ResultCode.REFUSED, "deadline must be finite", ticket_id=ticket_id,
                                     cancel_ticket_ids=cancel_ids)
             if deadline <= self._clock():
@@ -431,7 +516,8 @@ class LifecycleCoordinator:
                                     cancel_ticket_ids=cancel_ids)
             had_queued = bool(self._valid_queued())
             self._sequence += 1
-            ticket = Ticket(ticket_id, size_bytes, float(deadline), self._sequence)
+            ticket = Ticket(ticket_id, size_bytes, float(deadline), self._sequence,
+                            f"{self.incarnation}:ticket:{self._sequence}")
             self._active_tickets[ticket_id] = ticket
             if self.manual_hold or self.admission is not Admission.OPEN:
                 return self._result(ResultCode.PENDING, "ticket parked", ticket_id=ticket_id,
@@ -464,32 +550,46 @@ class LifecycleCoordinator:
             return self._result(ResultCode.OK, "ticket admitted", ticket_id=ticket.ticket_id,
                                 cancel_ticket_ids=cancel_ids)
 
-    def complete_ticket(self, ticket_id: str, *, generation: int, success: bool,
-                        uncertain: bool = False, cancelled: bool = False) -> Result:
+    def complete_ticket(self, ticket_id: str, *, execution_id: str, generation: int,
+                        physical_finished: bool, success: bool, uncertain: bool = False,
+                        cancelled: bool = False) -> Result:
         with self._lock:
+            if not self._valid_id(ticket_id) or not self._valid_id(execution_id):
+                return self._result(ResultCode.REFUSED, "invalid ticket execution identity")
             ticket = self._active_tickets.get(ticket_id)
             if ticket is None:
                 return self._result(ResultCode.NOT_FOUND, "ticket is not active", ticket_id=ticket_id)
+            if ticket.execution_id != execution_id:
+                return self._result(ResultCode.STALE, "execution identity mismatch", ticket_id=ticket_id)
             if ticket.state is not TicketState.ADMITTED:
                 return self._result(ResultCode.CONFLICT, "ticket is not admitted", ticket_id=ticket_id)
-            if ticket.generation != generation or generation != self.engine_generation:
-                ticket.state = TicketState.UNCERTAIN
-                self._remember_ticket(ticket)
-                self.recovery = RecoveryState.FENCED
-                self.admission = Admission.CLOSED
-                return self._result(ResultCode.STALE, "ticket generation mismatch; execution is uncertain",
+            if (type(generation) is not int or ticket.generation != generation
+                    or generation != self.engine_generation):
+                ticket.cancel_requested = True
+                self._mark_unknown_locked()
+                return self._result(ResultCode.STALE, "generation mismatch; physical work remains outstanding",
                                     ticket_id=ticket_id)
+            if (any(type(value) is not bool for value in (physical_finished, success, uncertain, cancelled))
+                    or not physical_finished or (success and (uncertain or cancelled)) or (uncertain and cancelled)):
+                ticket.cancel_requested = True
+                self._mark_unknown_locked()
+                return self._result(ResultCode.UNCERTAIN, "physical completion or terminal outcome is unverified",
+                                    ticket_id=ticket_id, execution_id=execution_id)
             ticket.state = TicketState.UNCERTAIN if uncertain else (
                 TicketState.CANCELLED if cancelled else (TicketState.COMPLETED if success else TicketState.FAILED)
             )
             self._remember_ticket(ticket)
-            return self._result(ResultCode.OK, "ticket terminal", ticket_id=ticket_id)
+            return self._result(ResultCode.OK, "ticket physically terminal", ticket_id=ticket_id)
 
-    def cancel(self, ticket_id: str) -> Result:
+    def cancel(self, ticket_id: str, *, execution_id: str) -> Result:
         with self._lock:
+            if not self._valid_id(ticket_id) or not self._valid_id(execution_id):
+                return self._result(ResultCode.REFUSED, "invalid ticket execution identity")
             ticket = self._active_tickets.get(ticket_id)
             if ticket is None:
                 return self._result(ResultCode.NOT_FOUND, "ticket is not active", ticket_id=ticket_id)
+            if ticket.execution_id != execution_id:
+                return self._result(ResultCode.STALE, "execution identity mismatch", ticket_id=ticket_id)
             if ticket.state is TicketState.ADMITTED:
                 if ticket.cancel_requested:
                     return self._result(ResultCode.PENDING, "cancellation is already requested", ticket_id=ticket_id)
@@ -518,11 +618,8 @@ class LifecycleCoordinator:
     def _cancel_reserved_load_locked(self, op: Operation, message: str) -> Result:
         if self.operation is not op or op.phase is not OperationPhase.RESERVED:
             return self._result(ResultCode.CONFLICT, "load effect is no longer reserved", op=op)
-        if self._has_unresolved_locked():
-            self.residency = Residency.UNKNOWN
-            self.resource = ResourceState.UNKNOWN
-            self.recovery = RecoveryState.FENCED
-            self.admission = Admission.CLOSED
+        if self._physical_unknown_locked():
+            self._mark_unknown_locked()
             self.operation = None
             result = self._result(ResultCode.UNCERTAIN, "reserved load cancelled but stale physical evidence remains",
                                   operation_id=op.operation_id)
@@ -552,18 +649,20 @@ class LifecycleCoordinator:
         with self._lock:
             op = self.operation
             if op is None or op.kind != "load":
-                return self._stale_effect_locked(effect, "no matching load operation")
+                return self._result(ResultCode.STALE, "no matching load operation")
             mismatch = self._validate_effect(op, effect, kind="spawn", resource=None)
             if mismatch:
-                return self._stale_effect_locked(effect, mismatch, op=op)
+                # A request for authority is not evidence that physical work occurred.
+                if op.effects.get("spawn") == effect and op.generation != self.engine_generation:
+                    return self._stale_effect_locked(effect, mismatch, op=op)
+                return self._result(ResultCode.STALE, mismatch, op=op)
             if op.phase is not OperationPhase.RESERVED or op.effect_phases.get("spawn") is not EffectPhase.RESERVED:
                 return self._result(ResultCode.CONFLICT, "spawn authorization is one-shot", op=op)
             cancel_ids = self._expire_locked()
-            if (self.manual_hold or self.recovery is not RecoveryState.RECONCILED or self._has_unresolved_locked()
-                    or not self.fence.thermal_ok or not self.fence.preflight_ok
-                    or self.service is not ServiceAvailability.READY):
+            if not self._permission_open_locked():
                 result = self._cancel_reserved_load_locked(op, "load fence changed before authorization")
-                refused = self._result(ResultCode.REFUSED, result.message, operation_id=op.operation_id,
+                refused = self._result(ResultCode.UNCERTAIN if result.code is ResultCode.UNCERTAIN else ResultCode.REFUSED,
+                                       result.message, operation_id=op.operation_id,
                                        cancel_ticket_ids=cancel_ids)
                 self._remember_operation(op, refused)
                 return refused
@@ -604,79 +703,48 @@ class LifecycleCoordinator:
             return self._result(ResultCode.PENDING, "physical spawn started", op=op)
 
     def spawn_complete(self, effect: Effect, *, success: bool, resource_acquired: bool) -> Result:
+        """False acquisition on failure means verified non-ownership, not missing evidence."""
         with self._lock:
             if type(success) is not bool or type(resource_acquired) is not bool:
-                self._stale_effect_locked(effect, "malformed spawn completion outcome")
-                return self._result(ResultCode.UNCERTAIN, "malformed spawn outcome retained as uncertainty",
-                                    operation_id=getattr(effect, "operation_id", None))
+                return self._physical_conflict_locked(effect, "malformed spawn completion outcome")
             op = self.operation
-            if op is None or op.kind != "load":
-                return self._complete_effect_without_operation(effect, success=success,
-                                                               resource_released=resource_acquired)
-            mismatch = self._validate_effect(op, effect, kind="spawn", resource=None)
-            if mismatch:
+            if op is None or op.kind != "load" or self._validate_effect(op, effect, kind="spawn", resource=None):
                 return self._complete_effect_without_operation(effect, success=success,
                                                                resource_released=resource_acquired)
             if op.phase is not OperationPhase.PHYSICAL_STARTED:
-                return self._result(ResultCode.CONFLICT, "spawn completion requires physical-start evidence", op=op)
+                return self._physical_conflict_locked(effect, "spawn completion lacks physical-start evidence", op=op)
             receipt = EffectReceipt(effect, success, resource_acquired)
             if not self._accept_effect_receipt_locked(receipt):
                 return self._result(ResultCode.CONFLICT, "duplicate or conflicting spawn receipt", op=op)
-            self._unresolved_effects.pop(self._effect_key(effect), None)
-            if not success or not resource_acquired:
-                if resource_acquired:
-                    self._set_unknown_locked(effect)
-                    result = self._finish_operation_locked(op, ResultCode.UNCERTAIN,
-                                                           "spawn failure has uncertain resource ownership")
-                else:
-                    self.residency = Residency.UNLOADED
-                    self.resource = ResourceState.NOT_OWNED
-                    self.recovery = RecoveryState.RECOVERING
-                    self.admission = Admission.CLOSED
-                    result = self._finish_operation_locked(op, ResultCode.FAILED,
-                                                           "spawn failed; explicit reconciliation required; tickets were not replayed")
-                return result
-            held_or_fenced = (
-                self.manual_hold or op.crossed_hold or self.recovery is not RecoveryState.RECONCILED
-                or self._has_unresolved_locked() or not self.fence.thermal_ok or not self.fence.preflight_ok
-                or self.service is not ServiceAvailability.READY
-            )
-            if held_or_fenced:
-                physically_uncertain = self._has_unresolved_locked()
-                self.residency = Residency.UNKNOWN if physically_uncertain else Residency.LOADED
-                self.resource = ResourceState.UNKNOWN if physically_uncertain else ResourceState.OWNED
-                self.admission = Admission.CLOSED
-                code = ResultCode.UNCERTAIN if physically_uncertain else ResultCode.OK
-            else:
-                self.residency = Residency.LOADED
-                self.resource = ResourceState.OWNED
-                self.admission = Admission.OPEN
-                code = ResultCode.OK
-            return self._finish_operation_locked(
-                op, code,
-                "spawn remains physically uncertain behind stale evidence" if self._has_unresolved_locked()
-                else "spawn reconciled behind hold or fence" if held_or_fenced else "model loaded",
-            )
+            # A matching receipt does not clear unrelated or earlier disputed evidence.
+            if success != resource_acquired:
+                self._set_unknown_locked(effect)
+            if self._physical_unknown_locked():
+                return self._finish_operation_locked(op, ResultCode.UNCERTAIN, "spawn ownership remains uncertain")
+            if not success:
+                self.residency = Residency.UNLOADED
+                self.resource = ResourceState.NOT_OWNED
+                self.recovery = RecoveryState.RECOVERING
+                return self._finish_operation_locked(op, ResultCode.FAILED,
+                                                     "spawn failed; explicit reconciliation required; tickets were not replayed")
+            self.residency = Residency.LOADED
+            self.resource = ResourceState.OWNED
+            return self._finish_operation_locked(op, ResultCode.OK, "model loaded; admission follows current fences")
 
     def _stale_effect_locked(self, effect: Effect, reason: str, *, op: Operation | None = None) -> Result:
-        if isinstance(effect, Effect):
-            self._retain_unresolved_locked(effect)
-            self.recovery = RecoveryState.FENCED
-            self.residency = Residency.UNKNOWN
-            self.resource = ResourceState.UNKNOWN
-            self.admission = Admission.CLOSED
+        self._set_unknown_locked(effect)
         return self._result(ResultCode.STALE, reason, operation_id=op.operation_id if op else getattr(effect, "operation_id", None))
+
+    def _physical_conflict_locked(self, effect: Effect, reason: str, *, op: Operation | None = None) -> Result:
+        self._set_unknown_locked(effect)
+        return self._result(ResultCode.UNCERTAIN, reason, operation_id=op.operation_id if op else getattr(effect, "operation_id", None))
 
     def _accept_effect_receipt_locked(self, receipt: EffectReceipt) -> bool:
         key = self._effect_key(receipt.effect)
         previous = self._effect_receipts.get(key)
         if previous is not None:
             if previous != receipt:
-                self._retain_unresolved_locked(receipt.effect)
-                self.recovery = RecoveryState.FENCED
-                self.residency = Residency.UNKNOWN
-                self.resource = ResourceState.UNKNOWN
-                self.admission = Admission.CLOSED
+                self._set_unknown_locked(receipt.effect)
             return False
         self._effect_receipts[key] = receipt
         self._effect_receipts.move_to_end(key)
@@ -693,11 +761,7 @@ class LifecycleCoordinator:
         previous = self._effect_receipts.get(key)
         if previous is not None:
             if previous != receipt:
-                self._retain_unresolved_locked(effect)
-                self.recovery = RecoveryState.FENCED
-                self.residency = Residency.UNKNOWN
-                self.resource = ResourceState.UNKNOWN
-                self.admission = Admission.CLOSED
+                self._set_unknown_locked(effect)
                 return self._result(ResultCode.UNCERTAIN, "conflicting duplicate receipt fenced resources",
                                     operation_id=effect.operation_id)
             return self._result(ResultCode.CONFLICT, "duplicate completion receipt", operation_id=effect.operation_id)
@@ -705,24 +769,21 @@ class LifecycleCoordinator:
         self._effect_receipts.move_to_end(key)
         while len(self._effect_receipts) > self.limits.max_operation_receipts:
             self._effect_receipts.popitem(last=False)
-        self._retain_unresolved_locked(effect)
-        self.recovery = RecoveryState.FENCED
-        self.residency = Residency.UNKNOWN
-        self.resource = ResourceState.UNKNOWN
-        self.admission = Admission.CLOSED
+        self._set_unknown_locked(effect)
         return self._result(ResultCode.STALE, "stale completion retained as unresolved evidence",
                             operation_id=effect.operation_id)
 
     def _set_unknown_locked(self, effect: Effect) -> None:
         self._retain_unresolved_locked(effect)
-        self.recovery = RecoveryState.FENCED
-        self.residency = Residency.UNKNOWN
-        self.resource = ResourceState.UNKNOWN
-        self.admission = Admission.CLOSED
+        self._mark_unknown_locked()
 
     def _finish_operation_locked(self, op: Operation, code: ResultCode, message: str, *,
                                  effects=(), follow_up_operation_id=None) -> Result:
         self.operation = None
+        if self._physical_unknown_locked():
+            self._mark_unknown_locked()
+            code = ResultCode.UNCERTAIN
+            message = "physical state remains uncertain; verified reconciliation required"
         result = self._result(code, message, effects=effects, operation_id=op.operation_id,
                               follow_up_operation_id=follow_up_operation_id)
         self._remember_operation(op, result)
@@ -737,9 +798,6 @@ class LifecycleCoordinator:
             if self.operation is not None and self.operation.kind == "lock_drain_unload":
                 return self._result(ResultCode.CONFLICT, "combined operation is active", op=self.operation)
             self.manual_hold = True
-            self.admission = Admission.CLOSED
-            if self.operation is not None and self.operation.kind == "load":
-                self.operation.crossed_hold = True
             return self._result(ResultCode.OK, "manual hold active")
 
     def unlock(self) -> Result:
@@ -747,20 +805,14 @@ class LifecycleCoordinator:
             if self.operation is not None and self.operation.kind == "lock_drain_unload":
                 return self._result(ResultCode.CONFLICT, "combined operation is active", op=self.operation)
             self.manual_hold = False
-            safe = (self.recovery is RecoveryState.RECONCILED and not self._has_unresolved_locked()
-                    and self.fence.thermal_ok and self.fence.preflight_ok
-                    and self.service is ServiceAvailability.READY)
-            if self.operation is not None and self.operation.kind == "load" and safe:
-                self.operation.crossed_hold = False
-            self.admission = Admission.OPEN if safe else Admission.CLOSED
-            if self.residency is Residency.UNLOADED and self._valid_queued() and safe:
-                return self._issue_load_locked(explicit=False)
-            return self._result(ResultCode.OK, "manual hold cleared")
+            return self._progress_demand_locked("manual hold cleared")
 
     def unload(self) -> Result:
         with self._lock:
             if self.operation is not None:
                 return self._result(ResultCode.CONFLICT, "another lifecycle operation is active", op=self.operation)
+            if self._physical_unknown_locked():
+                return self._result(ResultCode.UNCERTAIN, "resource ownership is unresolved")
             if self.in_flight:
                 return self._result(ResultCode.CONFLICT, "admitted work is still in flight")
             if self.residency is Residency.UNLOADED and self.resource is ResourceState.NOT_OWNED:
@@ -784,13 +836,17 @@ class LifecycleCoordinator:
         with self._lock:
             op = self.operation
             if op is None or op.kind not in ("unload", "lock_drain_unload"):
-                return self._stale_effect_locked(effect, "no matching teardown operation")
+                return self._result(ResultCode.STALE, "no matching teardown operation")
             mismatch = self._validate_effect(op, effect, kind="teardown", resource=getattr(effect, "resource", None))
             if mismatch:
-                return self._stale_effect_locked(effect, mismatch, op=op)
+                if effect in op.effects.values() and op.generation != self.engine_generation:
+                    return self._stale_effect_locked(effect, mismatch, op=op)
+                return self._result(ResultCode.STALE, mismatch, op=op)
             name = effect.resource
             if op.effect_phases.get(name) is not EffectPhase.RESERVED:
                 return self._result(ResultCode.CONFLICT, "teardown authorization is one-shot", op=op)
+            if self._physical_unknown_locked():
+                return self._result(ResultCode.UNCERTAIN, "teardown authorization requires reconciled ownership", op=op)
             op.effect_phases[name] = EffectPhase.AUTHORIZED
             return self._result(ResultCode.PENDING, "teardown effect authorized once", op=op)
 
@@ -814,8 +870,8 @@ class LifecycleCoordinator:
                 return self._result(ResultCode.CONFLICT, "another lifecycle operation is active", op=self.operation)
             self.manual_hold = True
             self.admission = Admission.CLOSED
-            if self.residency is Residency.UNKNOWN or self.resource is ResourceState.UNKNOWN or self._has_unresolved_locked():
-                self.recovery = RecoveryState.FENCED
+            if self._physical_unknown_locked():
+                self._mark_unknown_locked()
                 return self._result(ResultCode.REFUSED, "unknown resource state; hold retained")
             op = self._new_operation("lock_drain_unload", OperationPhase.DRAINING)
             if self.in_flight:
@@ -823,12 +879,12 @@ class LifecycleCoordinator:
             return self._begin_combined_teardown_locked(op)
 
     def _begin_combined_teardown_locked(self, op: Operation) -> Result:
+        if self._physical_unknown_locked():
+            return self._finish_operation_locked(op, ResultCode.UNCERTAIN, "resource ownership unresolved; hold retained")
         if self.residency is Residency.UNLOADED and self.resource is ResourceState.NOT_OWNED:
             return self._finish_operation_locked(op, ResultCode.OK, "hold active; already unloaded")
         if self.residency is not Residency.LOADED or self.resource is not ResourceState.OWNED:
-            self.residency = Residency.UNKNOWN
-            self.resource = ResourceState.UNKNOWN
-            self.recovery = RecoveryState.FENCED
+            self._mark_unknown_locked()
             return self._finish_operation_locked(op, ResultCode.UNCERTAIN, "teardown state unknown; hold retained")
         self.residency = Residency.UNLOADING
         self.resource = ResourceState.RELEASING
@@ -860,9 +916,7 @@ class LifecycleCoordinator:
     def teardown_complete(self, effect: Effect, *, success: bool, resource_released: bool) -> Result:
         with self._lock:
             if type(success) is not bool or type(resource_released) is not bool:
-                self._stale_effect_locked(effect, "malformed teardown completion outcome")
-                return self._result(ResultCode.UNCERTAIN, "malformed teardown outcome retained as uncertainty",
-                                    operation_id=getattr(effect, "operation_id", None))
+                return self._physical_conflict_locked(effect, "malformed teardown completion outcome")
             op = self.operation
             if op is None or op.kind not in ("unload", "lock_drain_unload"):
                 return self._complete_effect_without_operation(effect, success=success,
@@ -872,9 +926,14 @@ class LifecycleCoordinator:
                 return self._complete_effect_without_operation(effect, success=success,
                                                                resource_released=resource_released)
             name = effect.resource
-            if op.effect_phases.get(name) is not EffectPhase.PHYSICAL_STARTED:
-                return self._result(ResultCode.CONFLICT, "teardown completion requires physical-start evidence", op=op)
             receipt = EffectReceipt(effect, success, resource_released)
+            previous = op.receipts.get(name)
+            if previous is not None:
+                if previous != receipt:
+                    return self._physical_conflict_locked(effect, "contradictory active teardown receipt", op=op)
+                return self._result(ResultCode.CONFLICT, "duplicate teardown receipt", op=op)
+            if op.effect_phases.get(name) is not EffectPhase.PHYSICAL_STARTED:
+                return self._physical_conflict_locked(effect, "teardown completion lacks physical-start evidence", op=op)
             if not self._accept_effect_receipt_locked(receipt):
                 return self._result(ResultCode.CONFLICT, "duplicate or conflicting teardown receipt", op=op)
             op.effect_phases[name] = EffectPhase.COMPLETED
@@ -884,7 +943,7 @@ class LifecycleCoordinator:
                 self._set_unknown_locked(effect)
             if len(op.receipts) < 2:
                 return self._result(ResultCode.PENDING, "teardown is incomplete", op=op)
-            if op.failures or self._has_unresolved_locked():
+            if op.failures or self._physical_unknown_locked():
                 result = self._finish_operation_locked(op, ResultCode.UNCERTAIN,
                                                        "partial or unresolved teardown; recovery required")
                 self.manual_hold = self.manual_hold or op.kind == "lock_drain_unload"
@@ -896,14 +955,14 @@ class LifecycleCoordinator:
             self.resource = ResourceState.NOT_OWNED
             self.engine_generation += 1
             self.manual_hold = self.manual_hold or original_kind == "lock_drain_unload"
-            self.admission = Admission.CLOSED if self.manual_hold else Admission.OPEN
             base = self._finish_operation_locked(op, ResultCode.OK,
                                                  "locked, drained, and unloaded" if self.manual_hold else "unloaded")
             if original_kind == "unload" and self.admission is Admission.OPEN and self._valid_queued():
                 load_result = self._issue_load_locked(explicit=False)
                 follow = self.operation.operation_id if self.operation is not None else None
                 final = self._result(ResultCode.OK, base.message, effects=load_result.effects,
-                                     operation_id=original_id, follow_up_operation_id=follow)
+                                     operation_id=original_id, follow_up_operation_id=follow,
+                                      cancel_ticket_ids=load_result.cancel_ticket_ids)
                 self._remember_operation(op, final)
                 return final
             return base
@@ -917,6 +976,8 @@ class LifecycleCoordinator:
                 return self.drain_timeout(operation_id)
             if op.kind == "load":
                 if op.phase is OperationPhase.RESERVED:
+                    if self._physical_unknown_locked():
+                        return self._finish_operation_locked(op, ResultCode.UNCERTAIN, "reserved load timed out behind uncertainty")
                     self.residency = Residency.UNLOADED
                     self.resource = ResourceState.NOT_OWNED
                     return self._finish_operation_locked(op, ResultCode.FAILED,
@@ -930,47 +991,39 @@ class LifecycleCoordinator:
             if started:
                 for effect in op.effects.values():
                     self._retain_unresolved_locked(effect)
-                self.residency = Residency.UNKNOWN
-                self.resource = ResourceState.UNKNOWN
-                self.recovery = RecoveryState.FENCED
-                self.admission = Admission.CLOSED
+                self._mark_unknown_locked()
                 return self._finish_operation_locked(op, ResultCode.UNCERTAIN,
                                                      "teardown timed out after authorization; physical state unknown")
+            if self._physical_unknown_locked():
+                return self._finish_operation_locked(op, ResultCode.UNCERTAIN, "reserved teardown timed out behind uncertainty")
             if op.kind in ("unload", "lock_drain_unload"):
                 self.residency = Residency.LOADED
                 self.resource = ResourceState.OWNED
-                self.admission = Admission.CLOSED if self.manual_hold else Admission.OPEN
             result = self._finish_operation_locked(op, ResultCode.FAILED,
                                                    "teardown cancelled before any effect authorization")
             return result
+
+    def _progress_demand_locked(self, message: str) -> Result:
+        cancel_ids = self._expire_locked()
+        self._cancel_unissued_demand_load_locked()
+        self._project_admission_locked()
+        if (self.admission is Admission.OPEN and self.residency is Residency.UNLOADED
+                and self._valid_queued()):
+            load = self._issue_load_locked(explicit=False)
+            return self._result(load.code, message + "; queued demand progressed", effects=load.effects,
+                                operation_id=load.operation_id, follow_up_operation_id=load.operation_id,
+                                cancel_ticket_ids=cancel_ids + load.cancel_ticket_ids)
+        return self._result(ResultCode.OK, message, cancel_ticket_ids=cancel_ids)
 
     def set_fences(self, *, fence: Fence | None = None, recovery: RecoveryState | None = None) -> Result:
         with self._lock:
             if recovery is not None and recovery is not self.recovery:
                 return self._result(ResultCode.REFUSED, "only explicit reconciliation may change recovery state")
             if fence is not None:
+                if not isinstance(fence, Fence):
+                    return self._result(ResultCode.REFUSED, "invalid fence evidence")
                 self.fence = fence
-            safe = (self.recovery is RecoveryState.RECONCILED and not self._has_unresolved_locked()
-                    and self.fence.thermal_ok and self.fence.preflight_ok
-                    and self.service is ServiceAvailability.READY)
-            if self.manual_hold or not safe:
-                self.admission = Admission.CLOSED
-                return self._result(ResultCode.OK, "fences updated; admission remains closed")
-            if self.operation is not None and self.operation.kind == "load":
-                return self._result(ResultCode.PENDING, "fences are open; existing load remains coalesced", op=self.operation)
-            if self.residency is Residency.LOADED and self.resource is ResourceState.OWNED and self.operation is None:
-                self.admission = Admission.OPEN
-                return self._result(ResultCode.OK, "fences updated; loaded model admission reopened")
-            if self.residency is Residency.UNLOADED and self.resource is ResourceState.NOT_OWNED and self.operation is None:
-                self.admission = Admission.OPEN
-                if self._valid_queued():
-                    load_result = self._issue_load_locked(explicit=False)
-                    return self._result(load_result.code, "fences updated; queued demand progressed",
-                                        effects=load_result.effects, op=self.operation,
-                                        follow_up_operation_id=self.operation.operation_id if self.operation else None)
-                return self._result(ResultCode.OK, "fences updated; no valid queued demand")
-            self.admission = Admission.CLOSED
-            return self._result(ResultCode.REFUSED, "resource or operation state requires explicit reconciliation")
+            return self._progress_demand_locked("fences updated")
 
     def reconcile(
         self,
@@ -983,38 +1036,63 @@ class LifecycleCoordinator:
         quiescence_proven: bool = False,
         all_effects_resolved: bool = False,
         resolved_effects: tuple[EffectReceipt, ...] = (),
-        terminal_tickets: tuple[tuple[str, TicketState], ...] = (),
+        terminal_tickets: tuple[TerminalTicketEvidence, ...] = (),
     ) -> Result:
         """Apply a verified snapshot without silently dropping unresolved work.
 
-        Outstanding physical effects require quiescence proof and exact effect
-        identities. Admitted tickets require explicit terminal evidence. A caller
-        cannot clear UNKNOWN/FENCED by merely setting thermal or preflight state.
+        The caller must fence stale executors and verify physical quiescence before
+        asserting proof. Outstanding effects and admitted attempts require exact
+        identities; terminal logical uncertainty alone is not physical completion.
+        Evidence is validated before state is committed. A recovered hold may latch
+        a new hold, but only Unlock clears an existing hold.
         """
         with self._lock:
-            if (isinstance(engine_generation, bool) or not isinstance(engine_generation, int)
-                    or engine_generation < self.engine_generation):
+            if type(engine_generation) is not int or engine_generation < self.engine_generation:
                 return self._result(ResultCode.REFUSED, "engine generation regression is forbidden")
-            needs_quiescence = (
-                self._has_unresolved_locked()
-                or self.residency is Residency.UNKNOWN
-                or self.resource is ResourceState.UNKNOWN
-                or self.recovery in (RecoveryState.FENCED, RecoveryState.UNKNOWN)
-            )
+            if (type(manual_hold) is not bool or type(quiescence_proven) is not bool
+                    or type(all_effects_resolved) is not bool or not isinstance(recovery, RecoveryState)
+                    or not self._stable_pair(residency, resource)
+                    or not isinstance(resolved_effects, tuple) or not isinstance(terminal_tickets, tuple)
+                    or len(resolved_effects) > self.limits.max_operation_receipts + 2
+                    or len(terminal_tickets) > self.limits.max_in_flight):
+                return self._result(ResultCode.REFUSED, "invalid reconciliation snapshot or evidence")
+            if residency is Residency.UNKNOWN or recovery in (RecoveryState.FENCED, RecoveryState.UNKNOWN):
+                return self._result(ResultCode.REFUSED, "reconciliation requires a known stable snapshot")
+            needs_quiescence = (self._physical_unknown_locked() or self.in_flight > 0
+                                or (self.residency is Residency.LOADED and
+                                    (residency is not self.residency or engine_generation != self.engine_generation))
+                                or (self.residency in (Residency.UNLOADED, Residency.LOADING)
+                                    and residency is Residency.LOADED)
+                                or (self.residency is Residency.UNLOADING and residency is Residency.UNLOADED))
             if (needs_quiescence or all_effects_resolved) and not quiescence_proven:
                 return self._result(ResultCode.REFUSED, "unknown physical state requires verified quiescence")
             if any(not isinstance(receipt, EffectReceipt) or not self._valid_effect(receipt.effect)
                    or type(receipt.success) is not bool
-                   or (receipt.resource_released is not None and type(receipt.resource_released) is not bool)
+                   or type(receipt.resource_released) is not bool
                    for receipt in resolved_effects):
                 return self._result(ResultCode.REFUSED, "resolved effects require typed terminal receipts")
-            resolved_keys = {self._effect_key(receipt.effect) for receipt in resolved_effects}
+            resolved_map = {}
+            for receipt in resolved_effects:
+                key = self._effect_key(receipt.effect)
+                if key in resolved_map and resolved_map[key] != receipt:
+                    return self._result(ResultCode.REFUSED, "contradictory reconciliation receipts")
+                prior = self._effect_receipts.get(key)
+                if self.operation is not None:
+                    prior = next((r for r in self.operation.receipts.values() if r.effect == receipt.effect), prior)
+                if prior is not None and prior != receipt:
+                    return self._result(ResultCode.REFUSED, "reconciliation contradicts retained receipt; use verified global quiescence")
+                resolved_map[key] = receipt
+            resolved_keys = set(resolved_map)
             if not all_effects_resolved and not set(self._unresolved_effects).issubset(resolved_keys):
                 return self._result(ResultCode.REFUSED, "reconciliation does not identify every unresolved effect")
             if self._unresolved_overflow and not (quiescence_proven and all_effects_resolved):
                 return self._result(ResultCode.REFUSED, "overflow uncertainty requires global quiescence proof")
             active_op = self.operation
+            outstanding = set()
             if active_op is not None:
+                if (any(phase is not EffectPhase.RESERVED for phase in active_op.effect_phases.values())
+                        and not quiescence_proven):
+                    return self._result(ResultCode.REFUSED, "committed effects require verified quiescence", op=active_op)
                 outstanding = {
                     self._effect_key(effect)
                     for name, effect in active_op.effects.items()
@@ -1025,16 +1103,24 @@ class LifecycleCoordinator:
                     return self._result(ResultCode.REFUSED, "active physical effects remain unresolved", op=active_op)
                 # Reserved effects are cancelled by reconciliation: they never crossed
                 # the one-shot authorization boundary and therefore cannot be physical.
-            admitted = {key for key, ticket in self._active_tickets.items() if ticket.state is TicketState.ADMITTED}
-            terminal_map = dict(terminal_tickets)
-            if not admitted.issubset(terminal_map):
-                return self._result(ResultCode.REFUSED, "admitted tickets require terminal evidence")
-            for ticket_id in admitted:
-                state = terminal_map[ticket_id]
-                if state not in (TicketState.COMPLETED, TicketState.FAILED, TicketState.CANCELLED, TicketState.UNCERTAIN):
+            if not resolved_keys.issubset(set(self._unresolved_effects) | outstanding):
+                return self._result(ResultCode.REFUSED, "reconciliation receipt does not identify outstanding evidence")
+            admitted = {key: t for key, t in self._active_tickets.items() if t.state is TicketState.ADMITTED}
+            terminal_map = {}
+            for evidence in terminal_tickets:
+                if (not isinstance(evidence, TerminalTicketEvidence) or not self._valid_id(evidence.ticket_id)
+                        or evidence.physical_finished is not True or type(evidence.generation) is not int
+                        or evidence.state not in (TicketState.COMPLETED, TicketState.FAILED,
+                                                  TicketState.CANCELLED, TicketState.UNCERTAIN)):
                     return self._result(ResultCode.REFUSED, "invalid terminal ticket evidence")
-            for ticket_id in admitted:
-                ticket = self._active_tickets[ticket_id]
+                ticket = admitted.get(evidence.ticket_id)
+                if (ticket is None or ticket.execution_id != evidence.execution_id
+                        or ticket.generation != evidence.generation or evidence.ticket_id in terminal_map):
+                    return self._result(ResultCode.REFUSED, "ambiguous or stale terminal ticket identity")
+                terminal_map[evidence.ticket_id] = evidence.state
+            if set(admitted) != set(terminal_map):
+                return self._result(ResultCode.REFUSED, "admitted tickets require exact terminal evidence")
+            for ticket_id, ticket in admitted.items():
                 ticket.state = terminal_map[ticket_id]
                 self._remember_ticket(ticket)
             for receipt in resolved_effects:
@@ -1051,32 +1137,13 @@ class LifecycleCoordinator:
                 self._remember_operation(self.operation, Result(ResultCode.UNCERTAIN, "operation resolved by reconciliation",
                                                                  operation_id=self.operation.operation_id))
             self.operation = None
-            self.manual_hold = manual_hold
+            # Recovery may restore a durable hold but only an explicit Unlock clears one.
+            self.manual_hold = self.manual_hold or manual_hold
             self.residency = residency
             self.resource = resource
             self.recovery = recovery
             self.engine_generation = engine_generation
-            admission_safe = (
-                not manual_hold and recovery is RecoveryState.RECONCILED and not self._has_unresolved_locked()
-                and self.service is ServiceAvailability.READY
-                and ((residency is Residency.UNLOADED and resource is ResourceState.NOT_OWNED)
-                     or (residency is Residency.LOADED and resource is ResourceState.OWNED))
-            )
-            self.admission = Admission.OPEN if admission_safe else Admission.CLOSED
-            if residency is Residency.UNKNOWN or resource is ResourceState.UNKNOWN:
-                self.recovery = RecoveryState.FENCED
-                self.admission = Admission.CLOSED
-                return self._result(ResultCode.UNCERTAIN, "snapshot remains physically unknown")
-            if self._has_unresolved_locked():
-                self.recovery = RecoveryState.FENCED
-                self.admission = Admission.CLOSED
-                return self._result(ResultCode.UNCERTAIN, "unresolved stale evidence remains")
-            if not manual_hold and residency is Residency.UNLOADED and self.admission is Admission.OPEN and self._valid_queued():
-                load_result = self._issue_load_locked(explicit=False)
-                return self._result(load_result.code, "reconciled snapshot; queued demand progressed",
-                                    effects=load_result.effects, follow_up_operation_id=(
-                                        self.operation.operation_id if self.operation else None))
-            return self._result(ResultCode.OK, "snapshot reconciled")
+            return self._progress_demand_locked("snapshot reconciled")
 
     def _check(self) -> None:
         queued = sum(t.state is TicketState.QUEUED for t in self._active_tickets.values())
@@ -1091,10 +1158,29 @@ class LifecycleCoordinator:
         assert len(self._unresolved_effects) <= self.limits.max_operation_receipts
         if self.manual_hold:
             assert self.admission is not Admission.OPEN
-        if self.residency is Residency.UNKNOWN or self.resource is ResourceState.UNKNOWN:
-            assert self.recovery in (RecoveryState.FENCED, RecoveryState.UNKNOWN)
+        if self._physical_unknown_locked():
+            assert self.residency is Residency.UNKNOWN and self.resource is ResourceState.UNKNOWN
+            assert self.recovery is RecoveryState.FENCED and self.admission is Admission.CLOSED
+        if self.admission is Admission.OPEN:
+            assert self._permission_open_locked() and self.operation is None
+            assert self._stable_pair(self.residency, self.resource)
+        if in_flight:
+            assert self.residency in (Residency.LOADED, Residency.UNKNOWN)
+        assert len({t.execution_id for t in self._active_tickets.values()}) == len(self._active_tickets)
         if self.operation is not None and self.operation.kind == "lock_drain_unload":
             assert self.manual_hold and self.admission is Admission.CLOSED
-        for ticket in self._active_tickets.values():
+        for ticket_id, ticket in self._active_tickets.items():
+            assert ticket.ticket_id == ticket_id
+            assert ticket.state in (TicketState.QUEUED, TicketState.ADMITTED)
+            assert ticket.execution_id.startswith(self.incarnation + ":ticket:")
             assert type(ticket.size_bytes) is int and ticket.size_bytes > 0
             assert math.isfinite(ticket.deadline)
+        if self.operation is not None:
+            op = self.operation
+            assert op.operation_id.startswith(self.incarnation + ":op:")
+            assert set(op.effects) == set(op.effect_phases)
+            assert set(op.receipts).issubset(op.effects)
+            if op.kind == "load":
+                assert not in_flight and set(op.effects) == {"spawn"}
+            if op.phase is OperationPhase.TEARDOWN:
+                assert not in_flight and set(op.effects) == {"engine", "vision"}
