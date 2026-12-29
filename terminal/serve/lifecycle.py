@@ -733,6 +733,15 @@ class LifecycleCoordinator:
             self.resource = ResourceState.OWNED
             return self._finish_operation_locked(op, ResultCode.OK, "model loaded; admission follows current fences")
 
+    def report_effect_uncertain(self, effect: Effect) -> Result:
+        """Fence unverified physical work, even after the operation has timed out.
+
+        This is not a completion receipt or proof that an outstanding grant has
+        been consumed. Verified reconciliation must establish quiescence.
+        """
+        with self._lock:
+            return self._physical_conflict_locked(effect, "effect execution or outcome is unverified")
+
     def _stale_effect_locked(self, effect: Effect, reason: str, *, op: Operation | None = None) -> Result:
         self._set_unknown_locked(effect)
         return self._result(ResultCode.STALE, reason, operation_id=op.operation_id if op else getattr(effect, "operation_id", None))
