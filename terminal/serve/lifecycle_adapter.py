@@ -48,15 +48,24 @@ class AdmissionDecision:
     def from_result(cls, result: Result) -> AdmissionDecision:
         # Only request/admit_next results belong here. No separate state lookup:
         # eviction or a concurrent transition can invalidate a correlation ID.
-        code = result.code.value
+        try:
+            code = result.code.value
+        except (AttributeError, TypeError) as error:
+            raise ValueError("coordinator result has no valid status") from error
+        if not isinstance(code, str):
+            raise ValueError("coordinator result status must be text")
         if code not in ("ok", "pending"):
             return cls(result, None, None)
-        attempt = TicketAttempt(result.ticket_id, result.execution_id)
+        try:
+            attempt = TicketAttempt(result.ticket_id, result.execution_id)
+            generation = result.ticket_generation
+        except AttributeError as error:
+            raise ValueError("accepted coordinator result lacks attempt fields") from error
         if code == "pending":
-            if result.ticket_generation is not None:
+            if generation is not None:
                 raise ValueError("queued result unexpectedly contains a generation")
             return cls(result, attempt, None)
-        return cls(result, attempt, AdmittedAttempt(attempt, result.ticket_generation))
+        return cls(result, attempt, AdmittedAttempt(attempt, generation))
 
 
 class LifecycleAdapter:

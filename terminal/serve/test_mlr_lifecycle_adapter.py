@@ -65,7 +65,9 @@ class AdapterBoundaryTests(unittest.TestCase):
     def test_inconsistent_accepted_result_fails_without_fabricating_identity(self):
         for result in (response(Code.OK, "client", None, 0),
                        response(Code.OK, "client", "execution", None),
-                       response(Code.PENDING, "client", "execution", 0)):
+                       response(Code.PENDING, "client", "execution", 0),
+                       SimpleNamespace(code=None),
+                       SimpleNamespace(code=Code.OK)):
             with self.subTest(result=result), self.assertRaises(ValueError):
                 AdmissionDecision.from_result(result)
 
