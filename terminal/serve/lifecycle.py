@@ -66,14 +66,14 @@ class OperationPhase(Enum):
     DRAINING = "draining"
     RESERVED = "reserved"
     AUTHORIZED = "authorized"
-    PHYSICAL_STARTED = "physical_started"
+    DISPATCH_COMMITTED = "dispatch_committed"
     TEARDOWN = "teardown"
 
 
 class EffectPhase(Enum):
     RESERVED = "reserved"
     AUTHORIZED = "authorized"
-    PHYSICAL_STARTED = "physical_started"
+    DISPATCH_COMMITTED = "dispatch_committed"
     COMPLETED = "completed"
 
 
@@ -200,9 +200,10 @@ class LifecycleCoordinator:
     ``clock`` must be a pure, fast monotonic read; it is the only injected callable
     invoked while the state lock is held. Returned effects are reservations only.
     Authorization is the one-shot commitment to physical work. The executor must
-    consume that grant at most once, immediately before dispatch; *_started is
-    a report, not a second grant. An intervening hold/fence blocks new grants and
-    admission, not already committed work. Reconciliation must quiesce both
+    consume that grant at most once, immediately before dispatch; *_started records
+    logical dispatch commitment, not physical-start proof or a second grant. An
+    intervening hold/fence blocks new grants and admission, not committed work.
+    Reconciliation must quiesce both
     outstanding grants and physical work, not merely observe absent processes.
     No OS spawn is made atomic by this lock. Public state is observation-only;
     integrations must use methods and returned identities, not mutate attributes.
@@ -689,6 +690,7 @@ class LifecycleCoordinator:
             return self._cancel_reserved_load_locked(op, "reserved demand load cancelled before authorization")
 
     def spawn_started(self, effect: Effect) -> Result:
+        """Record the one-shot logical dispatch commitment, not physical-start proof."""
         with self._lock:
             op = self.operation
             if op is None or op.kind != "load":
@@ -700,9 +702,9 @@ class LifecycleCoordinator:
                 return self._physical_conflict_locked(effect, "physical spawn reported before authorization", op=op)
             if op.phase is not OperationPhase.AUTHORIZED or op.effect_phases.get("spawn") is not EffectPhase.AUTHORIZED:
                 return self._result(ResultCode.CONFLICT, "spawn is not authorized or already started", op=op)
-            op.phase = OperationPhase.PHYSICAL_STARTED
-            op.effect_phases["spawn"] = EffectPhase.PHYSICAL_STARTED
-            return self._result(ResultCode.PENDING, "physical spawn started", op=op)
+            op.phase = OperationPhase.DISPATCH_COMMITTED
+            op.effect_phases["spawn"] = EffectPhase.DISPATCH_COMMITTED
+            return self._result(ResultCode.PENDING, "spawn dispatch committed; physical start is unverified", op=op)
 
     def spawn_complete(self, effect: Effect, *, success: bool, resource_acquired: bool) -> Result:
         """False acquisition on failure means verified non-ownership, not missing evidence."""
@@ -713,8 +715,8 @@ class LifecycleCoordinator:
             if op is None or op.kind != "load" or self._validate_effect(op, effect, kind="spawn", resource=None):
                 return self._complete_effect_without_operation(effect, success=success,
                                                                resource_released=resource_acquired)
-            if op.phase is not OperationPhase.PHYSICAL_STARTED:
-                return self._physical_conflict_locked(effect, "spawn completion lacks physical-start evidence", op=op)
+            if op.phase is not OperationPhase.DISPATCH_COMMITTED:
+                return self._physical_conflict_locked(effect, "spawn completion lacks dispatch-commit acknowledgement", op=op)
             receipt = EffectReceipt(effect, success, resource_acquired)
             if not self._accept_effect_receipt_locked(receipt):
                 return self._result(ResultCode.CONFLICT, "duplicate or conflicting spawn receipt", op=op)
@@ -862,6 +864,7 @@ class LifecycleCoordinator:
             return self._result(ResultCode.PENDING, "teardown effect authorized once", op=op)
 
     def teardown_started(self, effect: Effect) -> Result:
+        """Record logical teardown dispatch commitment, not physical-release proof."""
         with self._lock:
             op = self.operation
             if op is None or op.kind not in ("unload", "lock_drain_unload"):
@@ -874,8 +877,8 @@ class LifecycleCoordinator:
                 return self._physical_conflict_locked(effect, "physical teardown reported before authorization", op=op)
             if op.effect_phases.get(name) is not EffectPhase.AUTHORIZED:
                 return self._result(ResultCode.CONFLICT, "teardown is not authorized or already started", op=op)
-            op.effect_phases[name] = EffectPhase.PHYSICAL_STARTED
-            return self._result(ResultCode.PENDING, "physical teardown started", op=op)
+            op.effect_phases[name] = EffectPhase.DISPATCH_COMMITTED
+            return self._result(ResultCode.PENDING, "teardown dispatch committed; physical release is unverified", op=op)
 
     def lock_drain_unload(self) -> Result:
         with self._lock:
@@ -945,8 +948,8 @@ class LifecycleCoordinator:
                 if previous != receipt:
                     return self._physical_conflict_locked(effect, "contradictory active teardown receipt", op=op)
                 return self._result(ResultCode.CONFLICT, "duplicate teardown receipt", op=op)
-            if op.effect_phases.get(name) is not EffectPhase.PHYSICAL_STARTED:
-                return self._physical_conflict_locked(effect, "teardown completion lacks physical-start evidence", op=op)
+            if op.effect_phases.get(name) is not EffectPhase.DISPATCH_COMMITTED:
+                return self._physical_conflict_locked(effect, "teardown completion lacks dispatch-commit acknowledgement", op=op)
             if not self._accept_effect_receipt_locked(receipt):
                 return self._result(ResultCode.CONFLICT, "duplicate or conflicting teardown receipt", op=op)
             op.effect_phases[name] = EffectPhase.COMPLETED
@@ -999,9 +1002,9 @@ class LifecycleCoordinator:
                 self._set_unknown_locked(effect)
                 return self._finish_operation_locked(op, ResultCode.UNCERTAIN,
                                                      "load timed out after authorization; physical state unknown")
-            started = any(phase in (EffectPhase.AUTHORIZED, EffectPhase.PHYSICAL_STARTED, EffectPhase.COMPLETED)
-                          for phase in op.effect_phases.values())
-            if started:
+            committed = any(phase in (EffectPhase.AUTHORIZED, EffectPhase.DISPATCH_COMMITTED, EffectPhase.COMPLETED)
+                            for phase in op.effect_phases.values())
+            if committed:
                 for effect in op.effects.values():
                     self._retain_unresolved_locked(effect)
                 self._mark_unknown_locked()
@@ -1109,7 +1112,7 @@ class LifecycleCoordinator:
                 outstanding = {
                     self._effect_key(effect)
                     for name, effect in active_op.effects.items()
-                    if active_op.effect_phases.get(name) in (EffectPhase.AUTHORIZED, EffectPhase.PHYSICAL_STARTED)
+                    if active_op.effect_phases.get(name) in (EffectPhase.AUTHORIZED, EffectPhase.DISPATCH_COMMITTED)
                     and name not in active_op.receipts
                 }
                 if outstanding and (not quiescence_proven or (not all_effects_resolved and not outstanding.issubset(resolved_keys))):

@@ -186,6 +186,27 @@ class CoordinatorExecutorTests(unittest.TestCase):
                                     residency=Residency.LOADED if loaded else Residency.UNLOADED,
                                     resource=ResourceState.OWNED if loaded else ResourceState.NOT_OWNED)
 
+    def test_two_executor_instances_consume_one_real_grant(self):
+        c = self.make()
+        effect, = c.load().effects
+        barrier = Barrier(3, timeout=5)
+        calls = []
+        calls_lock = Lock()
+        def backend(e):
+            with calls_lock:
+                calls.append(e)
+            return PhysicalOutcome(e, True, True)
+        executors = [EffectExecutor(c, backend), EffectExecutor(c, backend)]
+        def run(executor):
+            barrier.wait()
+            return executor.execute(effect)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(run, executor) for executor in executors]
+            barrier.wait()
+            reports = [future.result(timeout=5) for future in futures]
+        self.assertCountEqual([report.dispatched for report in reports], [True, False])
+        self.assertEqual(calls, [effect])
+
     def test_real_duplicate_dispatch_and_hold(self):
         from terminal.serve.lifecycle import Admission, Residency, ResultCode
         c = self.make()
@@ -218,6 +239,23 @@ class CoordinatorExecutorTests(unittest.TestCase):
         self.assertFalse(EffectExecutor(c, backend).execute(effect).dispatched)
         backend.assert_not_called()
 
+    def test_backend_callback_runs_without_coordinator_state_lock(self):
+        c = self.make()
+        effect, = c.load().effects
+        observed = Event()
+        def backend(e):
+            def inspect_state():
+                c.snapshot()
+                observed.set()
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                future = worker.submit(inspect_state)
+                self.assertTrue(observed.wait(5))
+                future.result(timeout=5)
+            return PhysicalOutcome(e, True, True)
+        report = EffectExecutor(c, backend).execute(effect)
+        self.assertTrue(report.dispatched)
+        self.assertTrue(observed.is_set())
+
     def test_partial_teardown_unverified_fences_remaining_grant(self):
         from terminal.serve.lifecycle import RecoveryState, Residency
         c = self.make(loaded=True)
@@ -229,6 +267,16 @@ class CoordinatorExecutorTests(unittest.TestCase):
         backend.assert_called_once_with(engine)
         self.assertIs(c.residency, Residency.UNKNOWN)
         self.assertIs(c.recovery, RecoveryState.FENCED)
+
+    def test_timeout_before_authorization_prevents_backend_dispatch(self):
+        c = self.make()
+        effect, = c.load().effects
+        self.assertIs(c.operation_timeout(effect.operation_id).code.value, "failed")
+        backend = Mock(return_value=PhysicalOutcome(effect, True, True))
+        report = EffectExecutor(c, backend).execute(effect)
+        self.assertFalse(report.dispatched)
+        self.assertEqual(report.authorization.code.value, "stale")
+        backend.assert_not_called()
 
     def test_timeout_and_late_result_remain_uncertain_no_replay(self):
         from terminal.serve.lifecycle import RecoveryState, Residency, ResultCode
