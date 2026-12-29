@@ -38,10 +38,13 @@ class ExecutorBoundaryTests(unittest.TestCase):
         self.effect = Reservation()
         self.c = Mock(spec=["authorize_spawn", "spawn_started", "spawn_complete",
                             "authorize_teardown", "teardown_started", "teardown_complete",
-                            "report_effect_uncertain"])
+                            "report_effect_uncertain", "begin_effect_invocation",
+                            "end_effect_invocation"])
+        self.token = object()
+        self.c.begin_effect_invocation.return_value = self.token
         for method in (self.c.authorize_spawn, self.c.spawn_started,
                        self.c.authorize_teardown, self.c.teardown_started):
-            method.side_effect = lambda effect: result(Code.PENDING, effect)
+            method.side_effect = lambda effect, **kw: result(Code.PENDING, effect)
         self.c.spawn_complete.side_effect = lambda effect, **kw: result(Code.OK, effect)
         self.c.teardown_complete.side_effect = lambda effect, **kw: result(Code.OK, effect)
         self.c.report_effect_uncertain.side_effect = lambda effect: result(Code.UNCERTAIN, effect)
@@ -50,8 +53,9 @@ class ExecutorBoundaryTests(unittest.TestCase):
 
     def test_exact_spawn_and_order(self):
         def backend(effect):
-            self.c.authorize_spawn.assert_called_once_with(effect)
-            self.c.spawn_started.assert_called_once_with(effect)
+            self.c.begin_effect_invocation.assert_called_once_with(effect)
+            self.c.authorize_spawn.assert_called_once_with(effect, invocation=self.token)
+            self.c.spawn_started.assert_called_once_with(effect, invocation=self.token)
             self.c.spawn_complete.assert_not_called()
             return PhysicalOutcome(effect, True, True)
         self.backend.side_effect = backend
@@ -59,6 +63,7 @@ class ExecutorBoundaryTests(unittest.TestCase):
         self.assertTrue(report.dispatched)
         self.assertIs(report.completion.code, Code.OK)
         self.c.spawn_complete.assert_called_once_with(self.effect, success=True, resource_acquired=True)
+        self.c.end_effect_invocation.assert_called_once_with(self.token)
 
     def test_teardown_routes_exact_resource_and_generation(self):
         effect = replace(self.effect, kind="teardown", resource="vision", generation=9)
@@ -134,6 +139,7 @@ class ExecutorBoundaryTests(unittest.TestCase):
                 with self.assertRaises(type(error)):
                     self.executor.execute(self.effect)
         self.assertEqual(self.backend.call_count, 2)
+        self.assertEqual(self.c.end_effect_invocation.call_count, 2)
         self.assertEqual(self.c.report_effect_uncertain.call_count, 2)
         self.c.spawn_complete.assert_not_called()
 
@@ -148,6 +154,15 @@ class ExecutorBoundaryTests(unittest.TestCase):
         self.assertEqual(self.c.report_effect_uncertain.call_count, 2)
         self.assertEqual(self.backend.call_count, 1)
 
+    def test_registration_refusal_never_authorizes_or_fences(self):
+        self.c.begin_effect_invocation.side_effect = RuntimeError("recovery closed")
+        with self.assertRaises(RuntimeError):
+            self.executor.execute(self.effect)
+        self.c.authorize_spawn.assert_not_called()
+        self.c.report_effect_uncertain.assert_not_called()
+        self.c.end_effect_invocation.assert_not_called()
+        self.backend.assert_not_called()
+
     def test_invalid_route_has_no_coordinator_or_backend_calls(self):
         for effect in (replace(self.effect, kind="unrecognized"),
                        replace(self.effect, kind="teardown", resource="unknown"),
@@ -160,7 +175,7 @@ class ExecutorBoundaryTests(unittest.TestCase):
     def test_concurrent_dispatch_consumes_only_one_fake_grant(self):
         gate = Lock()
         claimed = False
-        def authorize(effect):
+        def authorize(effect, **kw):
             nonlocal claimed
             with gate:
                 if claimed:
@@ -327,6 +342,152 @@ class CoordinatorExecutorTests(unittest.TestCase):
         self.assertIs(runner.execute(effects[1]).completion.code, ResultCode.OK)
         self.assertIs(c.resource, ResourceState.NOT_OWNED)
         self.assertTrue(c.manual_hold)
+
+
+class InvocationRecoveryTests(unittest.TestCase):
+    def make(self, **kw):
+        from terminal.serve.lifecycle import LifecycleCoordinator, Limits
+        return LifecycleCoordinator(limits=Limits(4, 20, max_operation_receipts=2),
+                                    clock=lambda: 10.0, **kw)
+
+    def reconcile_unloaded(self, c, **kw):
+        from terminal.serve.lifecycle import RecoveryState, Residency, ResourceState
+        return c.reconcile(manual_hold=False, residency=Residency.UNLOADED,
+                           resource=ResourceState.NOT_OWNED, recovery=RecoveryState.RECONCILED,
+                           engine_generation=c.snapshot()["engine_generation"], **kw)
+
+    def test_closed_recovery_blocks_new_invocations_and_raw_authorization(self):
+        from terminal.serve.lifecycle import Admission, ResultCode
+        c = self.make()
+        effect, = c.load().effects
+        owner = c.begin_effect_recovery()
+        self.assertIs(c.snapshot()["admission"], Admission.CLOSED)
+        self.assertIs(c.authorize_spawn(effect).code, ResultCode.REFUSED)
+        self.assertIs(c.load().code, ResultCode.REFUSED)
+        backend = Mock()
+        with self.assertRaises(RuntimeError):
+            EffectExecutor(c, backend).execute(effect)
+        backend.assert_not_called()
+        with self.assertRaises(RuntimeError):
+            c.begin_effect_recovery()
+        with self.assertRaises(RuntimeError):
+            c.seal_effect_recovery(object())
+        seal = c.seal_effect_recovery(owner)
+        self.assertIs(self.reconcile_unloaded(c, recovery_token=seal).code, ResultCode.REFUSED)
+        self.assertIs(self.reconcile_unloaded(c, quiescence_proven=True).code, ResultCode.REFUSED)
+        self.assertIs(self.reconcile_unloaded(c, recovery_token=seal, quiescence_proven=True,
+                                             all_effects_resolved=True).code, ResultCode.OK)
+        self.assertFalse(c.snapshot()["effect_recovery_closed"])
+        self.assertIs(self.reconcile_unloaded(c, recovery_token=seal, quiescence_proven=True).code,
+                      ResultCode.REFUSED)
+
+    def test_pre_authorization_invocation_blocks_sealing(self):
+        from terminal.serve.lifecycle import ResultCode
+        c = self.make()
+        effect, = c.load().effects
+        token = c.begin_effect_invocation(effect)
+        owner = c.begin_effect_recovery()
+        self.assertEqual(c.snapshot()["active_invocations"], 1)
+        with self.assertRaises(RuntimeError):
+            c.seal_effect_recovery(owner)
+        self.assertIs(c.authorize_spawn(effect, invocation=token).code, ResultCode.REFUSED)
+        c.end_effect_invocation(token)
+        self.assertEqual(c.snapshot()["active_invocations"], 0)
+        self.assertIsNotNone(c.seal_effect_recovery(owner))
+
+    def test_grant_owner_cannot_be_substituted_and_unreported_grant_fences(self):
+        from terminal.serve.lifecycle import RecoveryState, ResultCode
+        c = self.make()
+        effect, = c.load().effects
+        first = c.begin_effect_invocation(effect)
+        second = c.begin_effect_invocation(effect)
+        self.assertIs(c.authorize_spawn(effect, invocation=first).code, ResultCode.PENDING)
+        self.assertIs(c.authorize_spawn(effect, invocation=second).code, ResultCode.CONFLICT)
+        self.assertIs(c.spawn_started(effect, invocation=second).code, ResultCode.REFUSED)
+        self.assertIs(c.spawn_started(effect).code, ResultCode.REFUSED)
+        owner = c.begin_effect_recovery()
+        self.assertIs(c.spawn_started(effect, invocation=first).code, ResultCode.PENDING)
+        c.end_effect_invocation(second)
+        with self.assertRaises(RuntimeError):
+            c.seal_effect_recovery(owner)
+        c.end_effect_invocation(first)
+        self.assertIs(c.snapshot()["recovery"], RecoveryState.FENCED)
+        self.assertIsNotNone(c.seal_effect_recovery(owner))
+
+    def test_timeout_does_not_drain_blocked_backend(self):
+        from terminal.serve.lifecycle import ResultCode
+        c = self.make()
+        effect, = c.load().effects
+        entered, release = Event(), Event()
+        def backend(e):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test synchronization")
+            return PhysicalOutcome(e, True, True)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(EffectExecutor(c, backend).execute, effect)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertIs(c.operation_timeout(effect.operation_id).code, ResultCode.UNCERTAIN)
+                owner = c.begin_effect_recovery()
+                with self.assertRaises(RuntimeError):
+                    c.seal_effect_recovery(owner)
+                self.assertIs(self.reconcile_unloaded(c, quiescence_proven=True,
+                                                     all_effects_resolved=True).code, ResultCode.REFUSED)
+                self.assertEqual(c.snapshot()["active_invocations"], 1)
+            finally:
+                release.set()
+            self.assertIs(future.result(timeout=5).completion.code, ResultCode.STALE)
+        self.assertEqual(c.snapshot()["active_invocations"], 0)
+        seal = c.seal_effect_recovery(owner)
+        self.assertIs(self.reconcile_unloaded(c, recovery_token=seal, quiescence_proven=True,
+                                             all_effects_resolved=True).code, ResultCode.OK)
+
+    def test_late_evidence_invalidates_recovery_seal(self):
+        from terminal.serve.lifecycle import ResultCode
+        c = self.make()
+        effect, = c.load().effects
+        owner = c.begin_effect_recovery()
+        old_seal = c.seal_effect_recovery(owner)
+        c.report_effect_uncertain(effect)
+        self.assertIs(self.reconcile_unloaded(c, recovery_token=old_seal, quiescence_proven=True,
+                                             all_effects_resolved=True).code, ResultCode.REFUSED)
+        seal = c.seal_effect_recovery(owner)
+        self.assertIsNot(old_seal, seal)
+        self.assertIs(self.reconcile_unloaded(c, recovery_token=seal, quiescence_proven=True,
+                                             all_effects_resolved=True).code, ResultCode.OK)
+
+    def test_reentrant_recovery_refuses_seal_without_deadlock(self):
+        from terminal.serve.lifecycle import ResultCode
+        c = self.make()
+        effect, = c.load().effects
+        owners = []
+        def backend(e):
+            owners.append(c.begin_effect_recovery())
+            with self.assertRaises(RuntimeError):
+                c.seal_effect_recovery(owners[0])
+            return PhysicalOutcome(e, True, True)
+        self.assertIs(EffectExecutor(c, backend).execute(effect).completion.code, ResultCode.OK)
+        self.assertEqual(c.snapshot()["active_invocations"], 0)
+        self.assertTrue(c.snapshot()["effect_recovery_closed"])
+        self.assertIsNotNone(c.seal_effect_recovery(owners[0]))
+
+    def test_capacity_bounded_and_unmanaged_adoption_refused(self):
+        c = self.make()
+        effect, = c.load().effects
+        tokens = [c.begin_effect_invocation(effect) for _ in range(4)]
+        with self.assertRaises(RuntimeError):
+            c.begin_effect_invocation(effect)
+        for token in tokens:
+            c.end_effect_invocation(token)
+        self.assertEqual(c.snapshot()["active_invocations"], 0)
+        other = self.make()
+        effect, = other.load().effects
+        other.authorize_spawn(effect)
+        with self.assertRaises(RuntimeError):
+            other.begin_effect_invocation(effect)
+        with self.assertRaises(RuntimeError):
+            other.begin_effect_recovery()
 
 
 if __name__ == "__main__":

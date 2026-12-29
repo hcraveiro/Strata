@@ -2,9 +2,9 @@
 
 The coordinator owns the one-shot commitment. An injected offline backend
 reports physical evidence for exactly one reservation. No result or exception
-is interpreted as proof of resource release. Reconciliation must externally
-quiesce all callers, including committed calls that have not yet started;
-this module does not establish OS containment or enforce that recovery barrier.
+is interpreted as proof of resource release. The shared coordinator accounts for each caller before authorization through
+return. The recovery gate drains callers, not native processes; external
+physical evidence is still mandatory.
 """
 
 from __future__ import annotations
@@ -68,10 +68,22 @@ class EffectExecutor:
         else:
             raise ValueError("unsupported effect kind or resource")
 
+        # Register before requesting authority, so recovery cannot miss the
+        # invocation in the authorization-to-backend gap. Registration failure
+        # is a refusal, not evidence that physical work was attempted.
+        token = c.begin_effect_invocation(effect)
+        try:
+            return self._dispatch(effect, token, authorize, started, complete, resource_key)
+        finally:
+            c.end_effect_invocation(token)
+
+    def _dispatch(self, effect: Effect, token: object, authorize, started, complete,
+                  resource_key: str) -> DispatchReport:
+        c = self._coordinator
         # No local grant cache. The coordinator serializes competing executors.
         # A grant is consumed by this invocation, never returned as a callable.
         try:
-            grant = authorize(effect)
+            grant = authorize(effect, invocation=token)
             granted = self._granted(grant, effect)
         except BaseException:
             c.report_effect_uncertain(effect)
@@ -82,7 +94,7 @@ class EffectExecutor:
             return DispatchReport(grant)
 
         try:
-            start = started(effect)
+            start = started(effect, invocation=token)
             started_ok = self._granted(start, effect)
         except BaseException:
             c.report_effect_uncertain(effect)

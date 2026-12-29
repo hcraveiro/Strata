@@ -250,6 +250,12 @@ class LifecycleCoordinator:
         self._unresolved_overflow = False
         self._sequence = 0
         self._next_operation = 1
+        self._managed_dispatch = False
+        self._unmanaged_grant_issued = False
+        self._invocations: dict[object, Effect] = {}
+        self._invocation_grants: set[object] = set()
+        self._recovery_owner: object | None = None
+        self._recovery_seal: object | None = None
         if residency is Residency.UNKNOWN:
             self.recovery = RecoveryState.FENCED
         self._project_admission_locked()
@@ -312,7 +318,92 @@ class LifecycleCoordinator:
                 "operation_receipts": len(self._operation_receipts),
                 "unresolved_effects": self.unresolved_effect_count,
                 "unresolved_overflow": self._unresolved_overflow,
+                "managed_dispatch": self._managed_dispatch,
+                "active_invocations": len(self._invocations),
+                "effect_recovery_closed": self._recovery_owner is not None,
             }
+
+    def _enable_managed_dispatch_locked(self) -> None:
+        # Pure model tests may use the low-level API. A coordinator that has
+        # ever issued an untracked grant cannot be adopted by a managed executor.
+        if self._unmanaged_grant_issued:
+            raise RuntimeError("untracked effect grants require a separate recovery boundary")
+        self._managed_dispatch = True
+
+    def begin_effect_invocation(self, effect: Effect) -> object:
+        """Register a caller before authorization; no grant is issued here."""
+        with self._lock:
+            if not self._valid_effect(effect):
+                raise ValueError("invalid effect invocation identity")
+            if self._recovery_owner is not None:
+                raise RuntimeError("effect recovery is closed to new invocations")
+            if len(self._invocations) >= self.limits.max_operation_receipts + 2:
+                raise RuntimeError("effect invocation capacity exceeded")
+            self._enable_managed_dispatch_locked()
+            token = object()
+            self._invocations[token] = effect
+            return token
+
+    def end_effect_invocation(self, token: object) -> None:
+        """Release caller accounting, not resource ownership or physical proof."""
+        with self._lock:
+            effect = self._invocations.pop(token)
+            if token in self._invocation_grants:
+                self._invocation_grants.remove(token)
+                # If reporting failed or an interruption escaped the executor,
+                # never silently forget a commitment without a retained receipt.
+                key = self._effect_key(effect)
+                op = self.operation
+                active_receipt = op is not None and any(r.effect == effect for r in op.receipts.values())
+                if key not in self._effect_receipts and not active_receipt:
+                    self._set_unknown_locked(effect)
+            self._project_admission_locked()
+            self._check()
+
+    def begin_effect_recovery(self) -> object:
+        """Close new invocations and admission, even while callers remain active."""
+        with self._lock:
+            if self._recovery_owner is not None:
+                raise RuntimeError("effect recovery already has an owner")
+            self._enable_managed_dispatch_locked()
+            self._recovery_owner = object()
+            self._recovery_seal = None
+            self._project_admission_locked()
+            self._check()
+            return self._recovery_owner
+
+    def seal_effect_recovery(self, owner: object) -> object:
+        """Seal a drained caller boundary before collecting external evidence.
+
+        This never waits and never asserts that processes or resources are
+        quiescent. Late evidence invalidates the seal; the owner may seal again.
+        """
+        with self._lock:
+            if owner is None or owner is not self._recovery_owner:
+                raise RuntimeError("effect recovery owner mismatch")
+            if self._invocations:
+                raise RuntimeError("effect invocations remain active")
+            if self._recovery_seal is None:
+                self._recovery_seal = object()
+            return self._recovery_seal
+
+    def _invocation_allowed_locked(self, effect: Effect, token: object | None, *, committed=False) -> bool:
+        if not self._managed_dispatch:
+            return token is None and self._recovery_owner is None
+        if token is None or self._invocations.get(token) != effect:
+            return False
+        if committed:
+            return token in self._invocation_grants
+        return token not in self._invocation_grants and self._recovery_owner is None
+
+    def _record_invocation_grant_locked(self, token: object | None) -> None:
+        if self._managed_dispatch:
+            self._invocation_grants.add(token)
+        else:
+            self._unmanaged_grant_issued = True
+
+    def _invalidate_recovery_seal_locked(self) -> None:
+        self._recovery_seal = None
 
     def _new_operation(self, kind: str, phase: OperationPhase, *, explicit: bool = False) -> Operation:
         op_id = f"{self.incarnation}:op:{self._next_operation}"
@@ -362,7 +453,7 @@ class LifecycleCoordinator:
         self.admission = Admission.CLOSED
 
     def _permission_open_locked(self) -> bool:
-        return (not self.manual_hold and self.service is ServiceAvailability.READY
+        return (self._recovery_owner is None and not self.manual_hold and self.service is ServiceAvailability.READY
                 and self.recovery is RecoveryState.RECONCILED and not self._physical_unknown_locked()
                 and self.fence.thermal_ok and self.fence.preflight_ok)
 
@@ -454,6 +545,8 @@ class LifecycleCoordinator:
 
     def _issue_load_locked(self, *, explicit: bool) -> Result:
         cancel_ids = self._expire_locked()
+        if self._recovery_owner is not None:
+            return self._result(ResultCode.REFUSED, "effect recovery is closed", cancel_ticket_ids=cancel_ids)
         if self.manual_hold:
             return self._result(ResultCode.REFUSED, "manual hold is active", cancel_ticket_ids=cancel_ids)
         if self.recovery is not RecoveryState.RECONCILED or self._physical_unknown_locked():
@@ -555,6 +648,7 @@ class LifecycleCoordinator:
                         physical_finished: bool, success: bool, uncertain: bool = False,
                         cancelled: bool = False) -> Result:
         with self._lock:
+            self._invalidate_recovery_seal_locked()
             if not self._valid_id(ticket_id) or not self._valid_id(execution_id):
                 return self._result(ResultCode.REFUSED, "invalid ticket execution identity")
             ticket = self._active_tickets.get(ticket_id)
@@ -645,9 +739,11 @@ class LifecycleCoordinator:
             return "effect resource mismatch"
         return None
 
-    def authorize_spawn(self, effect: Effect) -> Result:
+    def authorize_spawn(self, effect: Effect, *, invocation: object | None = None) -> Result:
         """Win the one-shot RESERVED -> AUTHORIZED transition for the exact spawn effect."""
         with self._lock:
+            if not self._invocation_allowed_locked(effect, invocation):
+                return self._result(ResultCode.REFUSED, "effect invocation is not eligible for authorization")
             op = self.operation
             if op is None or op.kind != "load":
                 return self._result(ResultCode.STALE, "no matching load operation")
@@ -673,6 +769,7 @@ class LifecycleCoordinator:
                                     cancel_ticket_ids=cancel_ids)
             op.phase = OperationPhase.AUTHORIZED
             op.effect_phases["spawn"] = EffectPhase.AUTHORIZED
+            self._record_invocation_grant_locked(invocation)
             return self._result(ResultCode.PENDING, "spawn authorized once", op=op, cancel_ticket_ids=cancel_ids)
 
     def cancel_before_effect(self, operation_id: str) -> Result:
@@ -689,9 +786,11 @@ class LifecycleCoordinator:
                                     op=op, cancel_ticket_ids=cancel_ids)
             return self._cancel_reserved_load_locked(op, "reserved demand load cancelled before authorization")
 
-    def spawn_started(self, effect: Effect) -> Result:
+    def spawn_started(self, effect: Effect, *, invocation: object | None = None) -> Result:
         """Record the one-shot logical dispatch commitment, not physical-start proof."""
         with self._lock:
+            if not self._invocation_allowed_locked(effect, invocation, committed=True):
+                return self._result(ResultCode.REFUSED, "dispatch requires the original invocation grant")
             op = self.operation
             if op is None or op.kind != "load":
                 return self._stale_effect_locked(effect, "no matching load operation")
@@ -709,6 +808,7 @@ class LifecycleCoordinator:
     def spawn_complete(self, effect: Effect, *, success: bool, resource_acquired: bool) -> Result:
         """False acquisition on failure means verified non-ownership, not missing evidence."""
         with self._lock:
+            self._invalidate_recovery_seal_locked()
             if type(success) is not bool or type(resource_acquired) is not bool:
                 return self._physical_conflict_locked(effect, "malformed spawn completion outcome")
             op = self.operation
@@ -787,6 +887,7 @@ class LifecycleCoordinator:
                             operation_id=effect.operation_id)
 
     def _set_unknown_locked(self, effect: Effect) -> None:
+        self._invalidate_recovery_seal_locked()
         self._retain_unresolved_locked(effect)
         self._mark_unknown_locked()
 
@@ -822,6 +923,8 @@ class LifecycleCoordinator:
 
     def unload(self) -> Result:
         with self._lock:
+            if self._recovery_owner is not None:
+                return self._result(ResultCode.REFUSED, "effect recovery is closed")
             if self.operation is not None:
                 return self._result(ResultCode.CONFLICT, "another lifecycle operation is active", op=self.operation)
             if self._physical_unknown_locked():
@@ -845,8 +948,10 @@ class LifecycleCoordinator:
             op.effects[resource_name] = effect
             op.effect_phases[resource_name] = EffectPhase.RESERVED
 
-    def authorize_teardown(self, effect: Effect) -> Result:
+    def authorize_teardown(self, effect: Effect, *, invocation: object | None = None) -> Result:
         with self._lock:
+            if not self._invocation_allowed_locked(effect, invocation):
+                return self._result(ResultCode.REFUSED, "effect invocation is not eligible for authorization")
             op = self.operation
             if op is None or op.kind not in ("unload", "lock_drain_unload"):
                 return self._result(ResultCode.STALE, "no matching teardown operation")
@@ -861,11 +966,14 @@ class LifecycleCoordinator:
             if self._physical_unknown_locked():
                 return self._result(ResultCode.UNCERTAIN, "teardown authorization requires reconciled ownership", op=op)
             op.effect_phases[name] = EffectPhase.AUTHORIZED
+            self._record_invocation_grant_locked(invocation)
             return self._result(ResultCode.PENDING, "teardown effect authorized once", op=op)
 
-    def teardown_started(self, effect: Effect) -> Result:
+    def teardown_started(self, effect: Effect, *, invocation: object | None = None) -> Result:
         """Record logical teardown dispatch commitment, not physical-release proof."""
         with self._lock:
+            if not self._invocation_allowed_locked(effect, invocation, committed=True):
+                return self._result(ResultCode.REFUSED, "dispatch requires the original invocation grant")
             op = self.operation
             if op is None or op.kind not in ("unload", "lock_drain_unload"):
                 return self._stale_effect_locked(effect, "no matching teardown operation")
@@ -882,6 +990,8 @@ class LifecycleCoordinator:
 
     def lock_drain_unload(self) -> Result:
         with self._lock:
+            if self._recovery_owner is not None:
+                return self._result(ResultCode.REFUSED, "effect recovery is closed; use explicit Lock to retain hold")
             if self.operation is not None:
                 return self._result(ResultCode.CONFLICT, "another lifecycle operation is active", op=self.operation)
             self.manual_hold = True
@@ -931,6 +1041,7 @@ class LifecycleCoordinator:
 
     def teardown_complete(self, effect: Effect, *, success: bool, resource_released: bool) -> Result:
         with self._lock:
+            self._invalidate_recovery_seal_locked()
             if type(success) is not bool or type(resource_released) is not bool:
                 return self._physical_conflict_locked(effect, "malformed teardown completion outcome")
             op = self.operation
@@ -985,6 +1096,7 @@ class LifecycleCoordinator:
 
     def operation_timeout(self, operation_id: str) -> Result:
         with self._lock:
+            self._invalidate_recovery_seal_locked()
             op = self.operation
             if op is None or op.operation_id != operation_id:
                 return self._result(ResultCode.STALE, "operation is no longer active", operation_id=operation_id)
@@ -1053,6 +1165,7 @@ class LifecycleCoordinator:
         all_effects_resolved: bool = False,
         resolved_effects: tuple[EffectReceipt, ...] = (),
         terminal_tickets: tuple[TerminalTicketEvidence, ...] = (),
+        recovery_token: object | None = None,
     ) -> Result:
         """Apply a verified snapshot without silently dropping unresolved work.
 
@@ -1063,6 +1176,12 @@ class LifecycleCoordinator:
         a new hold, but only Unlock clears an existing hold.
         """
         with self._lock:
+            if self._managed_dispatch:
+                if (self._invocations or self._recovery_owner is None or self._recovery_seal is None
+                        or recovery_token is not self._recovery_seal or quiescence_proven is not True):
+                    return self._result(ResultCode.REFUSED, "managed recovery requires a drained seal and external quiescence evidence")
+            elif recovery_token is not None:
+                return self._result(ResultCode.REFUSED, "unexpected managed recovery token")
             if type(engine_generation) is not int or engine_generation < self.engine_generation:
                 return self._result(ResultCode.REFUSED, "engine generation regression is forbidden")
             if (type(manual_hold) is not bool or type(quiescence_proven) is not bool
@@ -1159,6 +1278,8 @@ class LifecycleCoordinator:
             self.resource = resource
             self.recovery = recovery
             self.engine_generation = engine_generation
+            self._recovery_owner = None
+            self._recovery_seal = None
             return self._progress_demand_locked("snapshot reconciled")
 
     def _check(self) -> None:
@@ -1172,6 +1293,13 @@ class LifecycleCoordinator:
         assert len(self._operation_receipts) <= self.limits.max_operation_receipts
         assert len(self._effect_receipts) <= self.limits.max_operation_receipts
         assert len(self._unresolved_effects) <= self.limits.max_operation_receipts
+        assert len(self._invocations) <= self.limits.max_operation_receipts + 2
+        assert self._invocation_grants.issubset(self._invocations)
+        assert not (self._managed_dispatch and self._unmanaged_grant_issued)
+        if self._recovery_seal is not None:
+            assert self._recovery_owner is not None and not self._invocations
+        if self._recovery_owner is not None:
+            assert self.admission is Admission.CLOSED
         if self.manual_hold:
             assert self.admission is not Admission.OPEN
         if self._physical_unknown_locked():
