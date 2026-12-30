@@ -4249,9 +4249,20 @@ class StrataEngine:
                     reason = ("ok" if raw_reason == "ok" else "insufficient SSD capacity"
                               if raw_reason == "capacity" else "rollback incomplete"
                               if raw_reason == "rollback_incomplete" else "transfer failed")
-                    return {"status": "rollback_incomplete" if cleanup else
-                                      "ok" if reason == "ok" else "partial" if transferred else "failed",
+                    # A published file can fail RAM release, but still remains among
+                    # the candidates. All eligible candidates not transferred remain
+                    # in RAM, so subtract that count before reporting protected entries.
+                    protected = remaining - (candidates - transferred)
+                    if protected < 0:
+                        raise ValueError("inconsistent protected snapshot count")
+                    status = ("rollback_incomplete" if cleanup else
+                              "partial" if reason == "ok" and protected else
+                              "ok" if reason == "ok" else "partial" if transferred else "failed")
+                    if reason == "ok" and protected:
+                        reason = "protected snapshots remain"
+                    return {"status": status,
                             "candidates": candidates, "transferred": transferred, "remaining": remaining,
+                            "protected": protected,
                             "logical_bytes_removed": removed, "session_bytes_written": written,
                             "cleanup_failed": bool(cleanup), "release_failed": bool(release),
                             "reason": reason, **({"retryable": False} if cleanup or release else {})}

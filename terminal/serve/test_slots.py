@@ -159,6 +159,7 @@ class Slots(unittest.TestCase):
         status, body = self.post(path, body, headers)
         self.assertEqual(status, 200, body)
         self.assertEqual(body["status"], "partial")
+        self.assertEqual(body["protected"], 0)
         self.assertEqual(body["logical_bytes_removed"], 80)
         self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
         self.assertEqual(self.svc.admission_reserved, 0)
@@ -170,6 +171,40 @@ class Slots(unittest.TestCase):
         self.assertEqual(self.engine.proc.sent, ["SPILL_PARKED\n"])
         with urllib.request.urlopen(urllib.request.Request(self.base + path + "/" + "a" * 32, headers=headers)) as response:
             self.assertEqual(json.loads(response.read()), body)
+
+    def test_explicit_spill_reports_protected_snapshots_as_partial(self):
+        self.svc.api_key = "spill-test-key"
+        self.addCleanup(setattr, self.svc, "api_key", None)
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        self.svc.explicit_spill_operations.clear()
+        path = "/v1/conversation-cache/spill"
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer spill-test-key"}
+        body = {"operation_id": "f" * 32, "server_instance": self.svc.explicit_spill_epoch}
+        self.engine.script = ["SPILL_DONE 0 0 1 0 0 0 0 ok\n"]
+        status, result = self.post(path, body, headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["reason"], "protected snapshots remain")
+        self.assertEqual((result["candidates"], result["transferred"], result["remaining"], result["protected"]),
+                         (0, 0, 1, 1))
+
+    def test_explicit_spill_distinguishes_empty_and_complete_results(self):
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        self.engine.script = ["SPILL_DONE 0 0 0 0 0 0 0 ok\n"]
+        empty = self.engine.spill_parked()
+        self.assertEqual((empty["status"], empty["candidates"], empty["transferred"], empty["remaining"], empty["protected"]),
+                         ("ok", 0, 0, 0, 0))
+
+        self.fresh_engine()
+        self.engine.can_spill_parked = True
+        self.engine.script = ["SPILL_FILE session 0 100\n", "SPILL_FILE session 100 100\n",
+                              "SPILL_FILE metadata 0 20\n", "SPILL_FILE metadata 20 20\n",
+                              "SPILL_DONE 1 1 0 80 100 0 0 ok\n"]
+        complete = self.engine.spill_parked()
+        self.assertEqual((complete["status"], complete["candidates"], complete["transferred"], complete["remaining"], complete["protected"]),
+                         ("ok", 1, 1, 0, 0))
 
     def test_explicit_spill_disconnect_retains_fifo_and_recoverable_result(self):
         import socket
@@ -317,6 +352,18 @@ class Slots(unittest.TestCase):
         with self.assertRaises(EngineDied):
             self.engine.spill_parked()
         self.assertTrue(self.engine.ended)
+
+    def test_explicit_spill_release_failure_is_not_counted_as_protected(self):
+        self.engine.can_spill_parked = True
+        self.addCleanup(setattr, self.engine, "can_spill_parked", False)
+        self.engine.script = ["SPILL_FILE session 0 100\n", "SPILL_FILE session 100 100\n",
+                              "SPILL_FILE metadata 0 20\n", "SPILL_FILE metadata 20 20\n",
+                              "SPILL_DONE 1 0 1 0 100 0 1 transfer_failed\n"]
+        result = self.engine.spill_parked()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual((result["candidates"], result["transferred"], result["remaining"], result["protected"]),
+                         (1, 0, 1, 0))
+        self.assertTrue(result["release_failed"])
 
     def test_explicit_spill_result_requires_completed_file_pair(self):
         self.engine.can_spill_parked = True
