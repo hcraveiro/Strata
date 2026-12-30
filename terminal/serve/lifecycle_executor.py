@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, TYPE_CHECKING
 
+from .lifecycle_evidence import EffectEvidence, classify_effect
+
 if TYPE_CHECKING:
     from .lifecycle import Effect, LifecycleCoordinator, Result
 
@@ -41,7 +43,7 @@ class EffectExecutor:
     """
 
     def __init__(self, coordinator: LifecycleCoordinator,
-                 backend: Callable[[Effect], PhysicalOutcome]) -> None:
+                 backend: Callable[[Effect], PhysicalOutcome | EffectEvidence]) -> None:
         if not callable(backend):
             raise TypeError("an explicit effect backend is required")
         self._coordinator = coordinator
@@ -106,7 +108,15 @@ class EffectExecutor:
 
         try:
             outcome = self._backend(effect)
-            if (not isinstance(outcome, PhysicalOutcome) or outcome.effect != effect
+            if isinstance(outcome, EffectEvidence):
+                flags = classify_effect(effect, outcome)
+                if flags is None:
+                    final = c.report_effect_uncertain(effect)
+                else:
+                    success, resource_flag = flags
+                    final = complete(effect, success=success, invocation=token, evidence=outcome,
+                                     **{resource_key: resource_flag})
+            elif (not isinstance(outcome, PhysicalOutcome) or outcome.effect != effect
                     or type(outcome.success) is not bool or type(outcome.resource_flag) is not bool):
                 final = c.report_effect_uncertain(effect)
             else:

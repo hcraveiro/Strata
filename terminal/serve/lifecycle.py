@@ -15,6 +15,10 @@ from threading import RLock
 from typing import Callable
 from uuid import uuid4
 
+from .lifecycle_evidence import (
+    EffectEvidence, RecoveryEvidence, classify_effect, verified_unloaded_recovery,
+)
+
 
 class ServiceAvailability(Enum):
     READY = "ready"
@@ -251,6 +255,8 @@ class LifecycleCoordinator:
         self._sequence = 0
         self._next_operation = 1
         self._managed_dispatch = False
+        self._physical_evidence_required = False
+        self._physical_scopes: dict[str, str] = {}
         self._unmanaged_grant_issued = False
         self._invocations: dict[object, Effect] = {}
         self._invocation_grants: set[object] = set()
@@ -260,6 +266,21 @@ class LifecycleCoordinator:
             self.recovery = RecoveryState.FENCED
         self._project_admission_locked()
         self._check()
+
+    @classmethod
+    def for_physical_evidence(cls, *, limits: Limits, clock: Callable[[], float]) -> LifecycleCoordinator:
+        """Offline strict construction: replacement starts fenced and held.
+
+        No runtime path constructs this instance. A future host recovery layer
+        must contain old incarnations and recover durable hold independently.
+        This conservative boundary only reconciles to a verified unloaded state.
+        """
+        coordinator = cls(limits=limits, clock=clock, residency=Residency.UNKNOWN,
+                          resource=ResourceState.UNKNOWN, recovery=RecoveryState.FENCED,
+                          manual_hold=True)
+        coordinator._physical_evidence_required = True
+        coordinator._managed_dispatch = True
+        return coordinator
 
     @property
     def incarnation(self) -> str:
@@ -319,6 +340,7 @@ class LifecycleCoordinator:
                 "unresolved_effects": self.unresolved_effect_count,
                 "unresolved_overflow": self._unresolved_overflow,
                 "managed_dispatch": self._managed_dispatch,
+                "physical_evidence_required": self._physical_evidence_required,
                 "active_invocations": len(self._invocations),
                 "effect_recovery_closed": self._recovery_owner is not None,
             }
@@ -805,10 +827,29 @@ class LifecycleCoordinator:
             op.effect_phases["spawn"] = EffectPhase.DISPATCH_COMMITTED
             return self._result(ResultCode.PENDING, "spawn dispatch committed; physical start is unverified", op=op)
 
-    def spawn_complete(self, effect: Effect, *, success: bool, resource_acquired: bool) -> Result:
+    def _completion_evidence_valid_locked(self, effect: Effect, *, invocation: object | None,
+                                          evidence: EffectEvidence | None, success: bool,
+                                          resource_flag: bool) -> bool:
+        if evidence is None:
+            return not self._physical_evidence_required
+        if not self._invocation_allowed_locked(effect, invocation, committed=True):
+            return False
+        if type(success) is not bool or type(resource_flag) is not bool:
+            return False
+        if classify_effect(effect, evidence) != (success, resource_flag):
+            return False
+        if self._physical_evidence_required and effect.kind == "teardown":
+            return self._physical_scopes.get(effect.resource) == evidence.observations[0].scope_identity
+        return True
+
+    def spawn_complete(self, effect: Effect, *, success: bool, resource_acquired: bool,
+                       invocation: object | None = None, evidence: EffectEvidence | None = None) -> Result:
         """False acquisition on failure means verified non-ownership, not missing evidence."""
         with self._lock:
             self._invalidate_recovery_seal_locked()
+            if not self._completion_evidence_valid_locked(effect, invocation=invocation, evidence=evidence,
+                                                          success=success, resource_flag=resource_acquired):
+                return self._physical_conflict_locked(effect, "spawn lacks matching physical evidence")
             if type(success) is not bool or type(resource_acquired) is not bool:
                 return self._physical_conflict_locked(effect, "malformed spawn completion outcome")
             op = self.operation
@@ -833,6 +874,9 @@ class LifecycleCoordinator:
                                                      "spawn failed; explicit reconciliation required; tickets were not replayed")
             self.residency = Residency.LOADED
             self.resource = ResourceState.OWNED
+            if self._physical_evidence_required:
+                self._physical_scopes = {observation.resource: observation.scope_identity
+                                         for observation in evidence.observations}
             return self._finish_operation_locked(op, ResultCode.OK, "model loaded; admission follows current fences")
 
     def report_effect_uncertain(self, effect: Effect) -> Result:
@@ -916,6 +960,9 @@ class LifecycleCoordinator:
 
     def unlock(self) -> Result:
         with self._lock:
+            if self._physical_evidence_required and (self._recovery_owner is not None
+                    or self.recovery is not RecoveryState.RECONCILED or self._physical_unknown_locked()):
+                return self._result(ResultCode.REFUSED, "verified recovery must precede Unlock")
             if self.operation is not None and self.operation.kind == "lock_drain_unload":
                 return self._result(ResultCode.CONFLICT, "combined operation is active", op=self.operation)
             self.manual_hold = False
@@ -1039,9 +1086,13 @@ class LifecycleCoordinator:
             self.admission = Admission.CLOSED
             return result
 
-    def teardown_complete(self, effect: Effect, *, success: bool, resource_released: bool) -> Result:
+    def teardown_complete(self, effect: Effect, *, success: bool, resource_released: bool,
+                          invocation: object | None = None, evidence: EffectEvidence | None = None) -> Result:
         with self._lock:
             self._invalidate_recovery_seal_locked()
+            if not self._completion_evidence_valid_locked(effect, invocation=invocation, evidence=evidence,
+                                                          success=success, resource_flag=resource_released):
+                return self._physical_conflict_locked(effect, "teardown lacks matching physical evidence")
             if type(success) is not bool or type(resource_released) is not bool:
                 return self._physical_conflict_locked(effect, "malformed teardown completion outcome")
             op = self.operation
@@ -1081,6 +1132,7 @@ class LifecycleCoordinator:
             self.residency = Residency.UNLOADED
             self.resource = ResourceState.NOT_OWNED
             self.engine_generation += 1
+            self._physical_scopes.clear()
             self.manual_hold = self.manual_hold or original_kind == "lock_drain_unload"
             base = self._finish_operation_locked(op, ResultCode.OK,
                                                  "locked, drained, and unloaded" if self.manual_hold else "unloaded")
@@ -1166,6 +1218,7 @@ class LifecycleCoordinator:
         resolved_effects: tuple[EffectReceipt, ...] = (),
         terminal_tickets: tuple[TerminalTicketEvidence, ...] = (),
         recovery_token: object | None = None,
+        recovery_evidence: RecoveryEvidence | None = None,
     ) -> Result:
         """Apply a verified snapshot without silently dropping unresolved work.
 
@@ -1182,6 +1235,20 @@ class LifecycleCoordinator:
                     return self._result(ResultCode.REFUSED, "managed recovery requires a drained seal and external quiescence evidence")
             elif recovery_token is not None:
                 return self._result(ResultCode.REFUSED, "unexpected managed recovery token")
+            if self._physical_evidence_required:
+                if (residency is not Residency.UNLOADED or resource is not ResourceState.NOT_OWNED
+                        or recovery is not RecoveryState.RECONCILED or all_effects_resolved is not True
+                        or resolved_effects != () or type(engine_generation) is not int
+                        or engine_generation != self.engine_generation + 1
+                        or not verified_unloaded_recovery(recovery_evidence, incarnation=self.incarnation,
+                                                         seal=self._recovery_seal,
+                                                         generation=self.engine_generation)):
+                    return self._result(ResultCode.REFUSED, "recovery requires current full unloaded evidence and a new generation")
+                if any(self._physical_scopes.get(observation.resource, observation.scope_identity)
+                       != observation.scope_identity for observation in recovery_evidence.observations):
+                    return self._result(ResultCode.REFUSED, "recovery scope identity mismatch")
+            elif recovery_evidence is not None:
+                return self._result(ResultCode.REFUSED, "unexpected strict recovery evidence")
             if type(engine_generation) is not int or engine_generation < self.engine_generation:
                 return self._result(ResultCode.REFUSED, "engine generation regression is forbidden")
             if (type(manual_hold) is not bool or type(quiescence_proven) is not bool
@@ -1278,6 +1345,7 @@ class LifecycleCoordinator:
             self.resource = resource
             self.recovery = recovery
             self.engine_generation = engine_generation
+            self._physical_scopes.clear()
             self._recovery_owner = None
             self._recovery_seal = None
             return self._progress_demand_locked("snapshot reconciled")
@@ -1296,6 +1364,8 @@ class LifecycleCoordinator:
         assert len(self._invocations) <= self.limits.max_operation_receipts + 2
         assert self._invocation_grants.issubset(self._invocations)
         assert not (self._managed_dispatch and self._unmanaged_grant_issued)
+        assert not self._physical_evidence_required or self._managed_dispatch
+        assert set(self._physical_scopes).issubset({"engine", "vision"})
         if self._recovery_seal is not None:
             assert self._recovery_owner is not None and not self._invocations
         if self._recovery_owner is not None:
