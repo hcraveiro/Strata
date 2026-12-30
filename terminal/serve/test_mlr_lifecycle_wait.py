@@ -129,6 +129,14 @@ class WaitContractTests(unittest.TestCase):
         self.admission.poll_attempt.assert_called_once_with(self.attempt)
         self.admission.cancel_waiting.assert_called_once_with(self.attempt)
 
+    def test_contradictory_admitted_decision_is_rejected_without_handoff(self):
+        self.admission.poll_attempt.return_value = decision(Code.OK, object(), self.grant)
+        with self.assertRaises(ValueError):
+            self.run_wait()
+        self.admission.poll_attempt.assert_called_once_with(self.attempt)
+        self.admission.cancel_waiting.assert_called_once_with(self.attempt)
+        self.admission.cancel.assert_not_called()
+
     def test_cancellation_reporting_failure_is_not_retried(self):
         self.gone = True
         self.admission.cancel_waiting.side_effect = RuntimeError("failed cancellation")

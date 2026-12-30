@@ -113,10 +113,25 @@ def wait_for_admission(admission: LifecycleAdapter, attempt: TicketAttempt, *, d
             if status is not None:
                 return stopped(status)
             decision = admission.poll_attempt(attempt)
-            if decision.admitted is not None:
-                if decision.admitted.attempt != attempt or decision.result.code.value != "ok":
+            try:
+                status_code = decision.result.code.value
+                decision_attempt = decision.attempt
+                admitted = decision.admitted
+            except AttributeError as error:
+                raise ValueError("admission returned a malformed decision") from error
+            if status_code not in ("ok", "pending", "conflict", "refused", "full", "not_found",
+                                   "stale", "failed", "uncertain", "expired"):
+                raise ValueError("admission returned an unknown status")
+            if status_code == "ok":
+                if (decision_attempt != attempt or admitted is None or admitted.attempt != attempt
+                        or type(admitted.generation) is not int or admitted.generation < 0):
                     raise ValueError("admission returned a mismatched grant")
-                granted = decision.admitted
+                granted = admitted
+            elif status_code == "pending":
+                if decision_attempt != attempt or admitted is not None:
+                    raise ValueError("pending admission returned contradictory identity")
+            elif decision_attempt is not None or admitted is not None:
+                raise ValueError("rejected admission unexpectedly contains an attempt")
             status = stop_status()
             if status is not None:
                 return stopped(status)
