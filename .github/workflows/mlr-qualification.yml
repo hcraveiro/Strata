@@ -1,0 +1,278 @@
+name: MLR qualification (fork self-hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-self-hosted
+  cancel-in-progress: false
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '1'
+  CTEST_PARALLEL_LEVEL: '2'
+  SOURCE_SHA: 'c3e27cdaa22aeab09bf9fc741c9eb7d9be514ccb'
+  EXPECTED_MLR_TESTS: '208'
+
+jobs:
+  linux:
+    name: Linux / MLR and serve regression
+    runs-on: [self-hosted, linux, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    container:
+      image: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+      options: --init
+    timeout-minutes: 150
+    steps:
+      - name: Container tools
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3 python3-venv gcc g++ cmake ninja-build make pkg-config curl xz-utils
+      - name: Verify mounted Docker socket is inaccessible
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import errno
+          import socket
+          import sys
+
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+              client.settimeout(3)
+              try:
+                  client.connect("/var/run/docker.sock")
+              except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                      raise
+                  print("Docker socket absent or access denied: PASS")
+              else:
+                  sys.exit("FAIL: Docker socket connection succeeded")
+          PY
+      - name: Validate requested SHA
+        shell: bash
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full lowercase commit SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Isolated Python environment
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-0"
+          echo "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-0/bin" >> "$GITHUB_PATH"
+      - name: Python packages
+        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+      - name: Exact MLR unittest gate
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, pathlib, runpy, shutil, sys, tempfile
+          root = pathlib.Path.cwd()
+          check = runpy.run_path(str(root / "tools" / "check"))
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-mlr-", dir=os.environ["RUNNER_TEMP"]))
+          modules = [
+              "terminal.serve.test_mlr_lifecycle",
+              "terminal.serve.test_mlr_lifecycle_adapter",
+              "terminal.serve.test_mlr_lifecycle_executor",
+              "terminal.serve.test_mlr_lifecycle_evidence",
+              "terminal.serve.test_mlr_lifecycle_transitions",
+              "terminal.serve.test_mlr_lifecycle_wait",
+              "terminal.serve.test_mlr_lifecycle_http",
+          ]
+          try:
+              ctx = check["Scratch"](str(scratch), True)
+              script = (
+                  "import os, sys, unittest; "
+                  "suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:]); "
+                  "expected = int(os.environ['EXPECTED_MLR_TESTS']); "
+                  "print('Collected MLR tests:', suite.countTestCases(), 'expected:', expected, flush=True); "
+                  "result = unittest.TextTestRunner(verbosity=2).run(suite); "
+                  "sys.exit(0 if result.wasSuccessful() and result.testsRun == expected and not result.skipped and not result.expectedFailures and not result.unexpectedSuccesses else 1)"
+              )
+              log = scratch / "mlr.log"
+              rc, seconds = check["run_cmd"]([sys.executable, "-c", script, *modules], str(root), ctx.env(), 600, str(log))
+              print("MLR EXIT", rc, "seconds", round(seconds, 1), flush=True)
+              if log.is_file():
+                  for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+                      print(line.encode("ascii", "backslashreplace").decode("ascii"))
+              sys.exit(0 if rc == 0 else 1)
+          finally:
+              shutil.rmtree(scratch)
+          PY
+      - name: tools/check
+        shell: bash
+        env:
+          CHECK_ONLY: py-serve
+          CHECK_SHARD: ''
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/strata-check.XXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          rc=0
+          args=(--jobs 1 --strict --timeout-scale 2 --only "$CHECK_ONLY" --scratch "$scratch/check" --json "$scratch/result.json")
+          if [ -n "$CHECK_SHARD" ]; then args+=(--shard "$CHECK_SHARD"); fi
+          python tools/check "${args[@]}" || rc=$?
+          if [ -f "$scratch/result.json" ]; then cat "$scratch/result.json"; else rc=1; fi
+          exit "$rc"
+      - name: Clean Python environment
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/strata-python-${{ github.run_id }}-${{ github.run_attempt }}-0"
+  windows:
+    name: Windows / MLR and serve regression
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    defaults:
+      run:
+        shell: powershell
+    timeout-minutes: 150
+    steps:
+      - name: Validate native account and filesystem isolation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator membership detected' }
+          if (($identity.Name -split '\\')[-1] -ne 'strata-runner') { throw 'Unexpected runner account' }
+          $denied = $false
+          try {
+              Get-ChildItem -LiteralPath 'C:\github-actions-runner\ois' -ErrorAction Stop | Out-Null
+          } catch [System.UnauthorizedAccessException] {
+              $denied = $true
+          }
+          if (-not $denied) { throw 'OIS directory readable or denial not established' }
+      - name: Validate requested SHA
+        shell: powershell
+        run: |
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') {
+              throw 'Expected a full lowercase commit SHA'
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        shell: powershell
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) {
+              throw 'Checked-out SHA does not match request'
+          }
+      - name: Copy protected Python distribution
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none'
+          $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-0'
+          if (Test-Path -LiteralPath $target) { throw 'Unexpected existing runtime directory' }
+          if (-not (Test-Path -LiteralPath (Join-Path $source 'python.exe') -PathType Leaf)) { throw 'Provisioned Python missing' }
+          New-Item -ItemType Directory -Path $target | Out-Null
+          robocopy $source $target /E /COPY:DAT /DCOPY:DAT /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { throw "Python copy failed: $LASTEXITCODE" }
+          $exe = Join-Path $target 'python.exe'
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $source 'python.exe') -Algorithm SHA256).Hash) { throw 'Interpreter hash mismatch' }
+          $env:PYTHONNOUSERSITE = '1'
+          Remove-Item Env:PYTHONHOME,Env:PYTHONPATH -ErrorAction SilentlyContinue
+          & $exe -I -c "import sys, pathlib, os; p=pathlib.Path(sys.executable).resolve().parent; assert sys.version_info[:3]==(3,12,10); assert pathlib.Path(sys.prefix).resolve()==p; assert sys.prefix==sys.base_prefix; assert pathlib.Path(sys._base_executable).resolve()==pathlib.Path(sys.executable).resolve(); print('Standalone runtime:',p)"
+          if ($LASTEXITCODE -ne 0) { throw 'Copied runtime is not standalone' }
+          $site = & $exe -I -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot locate isolated site-packages' }
+          $site = [IO.Path]::GetFullPath($site)
+          $expectedSite = Join-Path $target 'Lib\site-packages'
+          if ($site -ine $expectedSite) { throw "Unexpected site-packages: $site" }
+          & $exe -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --target $site -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          $target | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          (Join-Path $target 'Scripts') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "STRATA_CI_PYTHON=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          'PYTHONNOUSERSITE=1' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Verify standalone interpreter and child imports
+        run: |
+          @'
+          import os, sys, pathlib, subprocess, json
+          import pytest, jinja2, numpy
+          exe = pathlib.Path(os.environ["STRATA_CI_PYTHON"]).resolve()
+          root = exe.parent
+          assert pathlib.Path(sys.executable).resolve() == exe
+          assert sys.prefix == sys.base_prefix
+          for m in (pytest, jinja2, numpy):
+              assert pathlib.Path(m.__file__).resolve().is_relative_to(root), m.__file__
+          code = "import os,sys,json,jinja2,numpy; print(json.dumps(dict(pid=os.getpid(),ppid=os.getppid(),exe=sys.executable,prefix=sys.prefix,jinja=jinja2.__file__,numpy=numpy.__file__)),flush=True)"
+          env = dict(os.environ, PYTHONPATH=str(pathlib.Path.cwd()/"terminal"))
+          p = subprocess.Popen([sys.executable,"-c",code],env=env,stdout=subprocess.PIPE,text=True)
+          output,_ = p.communicate(timeout=30)
+          assert p.returncode == 0
+          data=json.loads(output)
+          assert data["pid"] == p.pid and data["ppid"] == os.getpid(), data
+          assert pathlib.Path(data["prefix"]).resolve() == root
+          for key in ("jinja","numpy"):
+              assert pathlib.Path(data[key]).resolve().is_relative_to(root), data
+          print("PASS: direct child PID, isolated imports after PYTHONPATH replacement")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exact MLR unittest gate
+        shell: powershell
+        run: |
+          @'
+          import os, pathlib, runpy, shutil, sys, tempfile
+          root = pathlib.Path.cwd()
+          check = runpy.run_path(str(root / "tools" / "check"))
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-mlr-", dir=os.environ["RUNNER_TEMP"]))
+          modules = [
+              "terminal.serve.test_mlr_lifecycle",
+              "terminal.serve.test_mlr_lifecycle_adapter",
+              "terminal.serve.test_mlr_lifecycle_executor",
+              "terminal.serve.test_mlr_lifecycle_evidence",
+              "terminal.serve.test_mlr_lifecycle_transitions",
+              "terminal.serve.test_mlr_lifecycle_wait",
+              "terminal.serve.test_mlr_lifecycle_http",
+          ]
+          try:
+              ctx = check["Scratch"](str(scratch), True)
+              script = (
+                  "import os, sys, unittest; "
+                  "suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:]); "
+                  "expected = int(os.environ['EXPECTED_MLR_TESTS']); "
+                  "print('Collected MLR tests:', suite.countTestCases(), 'expected:', expected, flush=True); "
+                  "result = unittest.TextTestRunner(verbosity=2).run(suite); "
+                  "sys.exit(0 if result.wasSuccessful() and result.testsRun == expected and not result.skipped and not result.expectedFailures and not result.unexpectedSuccesses else 1)"
+              )
+              log = scratch / "mlr.log"
+              rc, seconds = check["run_cmd"]([sys.executable, "-c", script, *modules], str(root), ctx.env(), 600, str(log))
+              print("MLR EXIT", rc, "seconds", round(seconds, 1), flush=True)
+              if log.is_file():
+                  for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+                      print(line.encode("ascii", "backslashreplace").decode("ascii"))
+              sys.exit(0 if rc == 0 else 1)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: tools/check
+        env:
+          CHECK_ONLY: py-serve
+          CHECK_SHARD: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP ('strata-check-' + [guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+              $checkArgs = @('tools/check','--jobs','1','--strict','--timeout-scale','2','--only',$env:CHECK_ONLY,'--scratch',(Join-Path $scratch 'check'),'--json',(Join-Path $scratch 'result.json'))
+              if ($env:CHECK_SHARD) { $checkArgs += @('--shard',$env:CHECK_SHARD) }
+              python @checkArgs
+              $rc = $LASTEXITCODE
+              $result = Join-Path $scratch 'result.json'
+              if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result } else { $rc = 1 }
+              if ($rc -ne 0) { throw "tools/check failed: $rc" }
+          } finally {
+              Remove-Item -LiteralPath $scratch -Recurse -Force
+          }
+      - name: Clean copied Python
+        if: always()
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-0'
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }
