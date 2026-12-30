@@ -634,31 +634,27 @@ public:
         return m;
     }
 
-    /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
-    /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
-    /// An owned persistent tier keeps entries on transient memory, storage or I/O failures.
-    /// Invalid files are still discarded; peer and nonpersistent policies are unchanged.
-    /// `ram_short` reports only memory refusal, not other retryable errors.
+    /// Reads an entry back into out; removes a temporary entry on success.
+    /// Persistent and temporary entries refused for RAM remain available (Q4-73).
+    /// Owned persistent entries also survive transient storage and I/O failures.
+    /// Invalid owned entries are discarded; peer failure handling is unchanged.
+    /// ram_short reports memory refusal only.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error, bool* ram_short = nullptr) {
         if (ram_short) *ram_short = false;
         std::filesystem::path f;
-        bool peer = false, keep = false;
+        bool peer = false, keep_after_ok = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             f = entries_[i].file;
             peer = entries_[i].peer;
-            keep = peer || ns_.persistent();
+            keep_after_ok = peer || ns_.persistent();
             entries_[i].used = ++tick_;
-            if (!peer) {   // kept: a restart finds it again; the next spill that extends it replaces it
+            if (!peer && ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 std::error_code ec;
                 std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
-            }
-            if (!keep) {
-                budget_.drop(entries_[i].bytes);
-                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             }
         }
         SavedConversation image;
@@ -673,10 +669,14 @@ public:
         }
         const bool short_of_ram = !ok && st.error == SessionError::memory;
         if (ram_short) *ram_short = short_of_ram;
-        if (!keep) {
-            std::error_code ec;
-            std::filesystem::remove(f, ec);
-        } else if (!ok && !short_of_ram && (peer || st.error == SessionError::invalid)) {
+        if (ok) {
+            if (!keep_after_ok) {
+                std::lock_guard<std::mutex> lk(mu_);
+                const size_t i = index_locked(serial);
+                if (i != SIZE_MAX) drop_locked(i);
+            }
+            out = std::move(image);
+        } else if (!short_of_ram && (peer || !keep_after_ok || st.error == SessionError::invalid)) {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i != SIZE_MAX) {
@@ -684,7 +684,6 @@ public:
                 else drop_locked(i);   // (a file that does not read back is not tried again; one refused for RAM is)
             }
         }
-        if (ok) out = std::move(image);
         return ok;
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {
@@ -711,15 +710,18 @@ public:
     /// token counts of the deleted entries.
 #ifdef STRATA_WITH_LOOP
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {}) {
+                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {},
+                                        uint64_t keep_serial = 0) {
 #else
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
-                                        const std::vector<ConversationCheckpoint>& checks = {}) {
+                                        const std::vector<ConversationCheckpoint>& checks = {}, uint64_t keep_serial = 0) {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
         if (entries_.empty()) return {};
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
+            if (keep_serial != 0 && entries_[i].serial == keep_serial) continue;
+            else
 #ifdef STRATA_WITH_LOOP
             if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
                 superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
