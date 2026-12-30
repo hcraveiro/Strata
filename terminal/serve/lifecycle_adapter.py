@@ -86,6 +86,19 @@ class LifecycleAdapter:
     def admit_next(self) -> AdmissionDecision:
         return AdmissionDecision.from_result(self._coordinator.admit_next())
 
+    def poll_attempt(self, attempt: TicketAttempt) -> AdmissionDecision:
+        """Try to admit only the exact attempt retained by this caller."""
+        if not isinstance(attempt, TicketAttempt):
+            raise TypeError("an exact ticket attempt is required")
+        return AdmissionDecision.from_result(self._coordinator.admit_attempt(
+            attempt.ticket_id, execution_id=attempt.execution_id))
+
+    def cancel_waiting(self, attempt: TicketAttempt) -> Result:
+        """Abandon a queued attempt without cancelling an already-admitted one."""
+        if not isinstance(attempt, TicketAttempt):
+            raise TypeError("an exact ticket attempt is required")
+        return self._coordinator.cancel(attempt.ticket_id, execution_id=attempt.execution_id, queued_only=True)
+
     def cancel(self, attempt: TicketAttempt) -> Result:
         if not isinstance(attempt, TicketAttempt):
             raise TypeError("an exact ticket attempt is required")

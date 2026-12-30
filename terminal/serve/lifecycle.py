@@ -87,6 +87,7 @@ class ResultCode(Enum):
     REFUSED = "refused"
     FULL = "full"
     NOT_FOUND = "not_found"
+    EXPIRED = "expired"
     STALE = "stale"
     PENDING = "pending"
     FAILED = "failed"
@@ -667,6 +668,42 @@ class LifecycleCoordinator:
             return self._result(ResultCode.OK, "ticket admitted", ticket_id=ticket.ticket_id,
                                 cancel_ticket_ids=cancel_ids)
 
+    def admit_attempt(self, ticket_id: str, *, execution_id: str) -> Result:
+        """Grant only this caller's queued attempt, once and in FIFO order.
+
+        A transport waiter cannot claim another ticket by polling faster.
+        PENDING preserves the exact queued attempt, never an admitted handle.
+        Expiry and admission share the coordinator's clock and state lock.
+        """
+        with self._lock:
+            cancel_ids = self._expire_locked()
+            self._cancel_unissued_demand_load_locked()
+            if not self._valid_id(ticket_id) or not self._valid_id(execution_id):
+                return self._result(ResultCode.REFUSED, "invalid ticket execution identity", cancel_ticket_ids=cancel_ids)
+            ticket = self._active_tickets.get(ticket_id)
+            if ticket is None:
+                receipt = self._ticket_receipts.get(ticket_id)
+                if receipt is not None and receipt.execution_id != execution_id:
+                    return self._result(ResultCode.STALE, "execution identity mismatch", cancel_ticket_ids=cancel_ids)
+                if receipt is not None and receipt.state is TicketState.EXPIRED:
+                    return self._result(ResultCode.EXPIRED, "queue deadline expired", cancel_ticket_ids=cancel_ids)
+                return self._result(ResultCode.NOT_FOUND, "ticket is not active", cancel_ticket_ids=cancel_ids)
+            if ticket.execution_id != execution_id:
+                return self._result(ResultCode.STALE, "execution identity mismatch", cancel_ticket_ids=cancel_ids)
+            if ticket.state is not TicketState.QUEUED:
+                return self._result(ResultCode.CONFLICT, "attempt already admitted or terminal", cancel_ticket_ids=cancel_ids)
+            if self.service is not ServiceAvailability.READY:
+                return self._result(ResultCode.REFUSED, "service is not ready", cancel_ticket_ids=cancel_ids)
+            queued = self._valid_queued()
+            if (not self._dispatch_allowed() or self.in_flight >= self.limits.max_in_flight
+                    or not queued or queued[0] is not ticket):
+                return self._result(ResultCode.PENDING, "ticket awaits FIFO admission", ticket_id=ticket_id,
+                                    execution_id=execution_id, cancel_ticket_ids=cancel_ids)
+            ticket.state = TicketState.ADMITTED
+            ticket.generation = self.engine_generation
+            return self._result(ResultCode.OK, "ticket admitted", ticket_id=ticket_id,
+                                execution_id=execution_id, cancel_ticket_ids=cancel_ids)
+
     def complete_ticket(self, ticket_id: str, *, execution_id: str, generation: int,
                         physical_finished: bool, success: bool, uncertain: bool = False,
                         cancelled: bool = False) -> Result:
@@ -699,8 +736,10 @@ class LifecycleCoordinator:
             self._remember_ticket(ticket)
             return self._result(ResultCode.OK, "ticket physically terminal", ticket_id=ticket_id)
 
-    def cancel(self, ticket_id: str, *, execution_id: str) -> Result:
+    def cancel(self, ticket_id: str, *, execution_id: str, queued_only: bool = False) -> Result:
         with self._lock:
+            if type(queued_only) is not bool:
+                return self._result(ResultCode.REFUSED, "invalid cancellation scope")
             if not self._valid_id(ticket_id) or not self._valid_id(execution_id):
                 return self._result(ResultCode.REFUSED, "invalid ticket execution identity")
             ticket = self._active_tickets.get(ticket_id)
@@ -709,6 +748,8 @@ class LifecycleCoordinator:
             if ticket.execution_id != execution_id:
                 return self._result(ResultCode.STALE, "execution identity mismatch", ticket_id=ticket_id)
             if ticket.state is TicketState.ADMITTED:
+                if queued_only:
+                    return self._result(ResultCode.CONFLICT, "queued-only cancellation cannot cancel admitted work")
                 if ticket.cancel_requested:
                     return self._result(ResultCode.PENDING, "cancellation is already requested", ticket_id=ticket_id)
                 ticket.cancel_requested = True
