@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from terminal.serve.lifecycle_http import IngressBudget, InferenceReply, serve_request, _serve_request
+from terminal.serve.lifecycle_http import IngressBudget, InferenceReply, guarded_handler, serve_request, _serve_request
 
 
 class Code(Enum):
@@ -91,8 +91,33 @@ class FakeAdmission:
             return SimpleNamespace(code=Code.OK)
 
 
+class BoundedTestServer(ThreadingHTTPServer):
+    """Test-only worker ownership; no unbounded thread creation before headers."""
+    daemon_threads = False
+
+    def __init__(self, address, handler, max_connections):
+        self.slots = threading.BoundedSemaphore(max_connections)
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 class SocketFixture:
-    def __init__(self, path, *, strict=False):
+    def __init__(self, path, *, strict=False, guard=None, existing=None, max_connections=4):
         self.path = path
         serve = serve_request if strict else _serve_request
         self.budget = IngressBudget(max_requests=2, max_bytes=100000)
@@ -103,21 +128,33 @@ class SocketFixture:
         self.options = dict(timeout=1.5, max_body=4096, working_allowance=4096, max_reply=4096,
                             stall=0.15, heartbeat_interval=0.03, poll_interval=0.01)
         fixture = self
+        base = BaseHTTPRequestHandler if existing is None else existing[0]
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(base):
             def do_POST(self):
                 try:
-                    serve(self, fixture.path, fixture.budget,
-                                  authorized=lambda h: h.headers.get("Authorization") == "Bearer fixture",
-                                  offer_effects=fixture.offer, infer=fixture.infer,
-                                  stopping=fixture.stop.is_set, **fixture.options)
+                    options = dict(fixture.options)
+                    if guard is not None:
+                        options["ingress_deadline"] = self.ingress_deadline
+                    if existing is not None:
+                        self.body_read = True
+                        if not self._authorized() or self._foreign_page():
+                            return
+                        options["chunk_writer"] = existing[1]
+                    authorized = (lambda h: True) if existing is not None else (
+                        lambda h: h.headers.get("Authorization") == "Bearer fixture")
+                    serve(self, fixture.path, fixture.budget, authorized=authorized,
+                          offer_effects=fixture.offer, infer=fixture.infer,
+                          stopping=fixture.stop.is_set, **options)
                 finally:
                     fixture.finished.set()
 
             def log_message(self, *args):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if guard is not None:
+            Handler = guarded_handler(Handler, **guard)
+        self.server = BoundedTestServer(("127.0.0.1", 0), Handler, max_connections)
         # Let server_close join request workers instead of abandoning daemon threads.
         self.server.daemon_threads = False
         self.thread = threading.Thread(target=lambda: self.server.serve_forever(poll_interval=0.01))
@@ -227,10 +264,102 @@ class HttpSocketTests(unittest.TestCase):
         self.assertTrue(self.fixture.finished.wait(2))
         self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
 
-    def test_oversize_and_chunked_refused_before_submit(self):
+    def test_oversize_and_ambiguous_framing_refused_before_submit(self):
         self.fixture.options["max_body"] = 32
         self.assertEqual(self.read(body=b"x" * 64)[0], 413)
-        self.assertEqual(self.read(body=b"0\r\n\r\n", headers={"Transfer-Encoding": "chunked"})[0], 400)
+        self.assertEqual(self.read(body=b"0\r\n\r\n", headers={"Transfer-Encoding": "chunked", "Content-Length": "5"})[0], 400)
+        self.assertEqual(self.admission.calls, [])
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+
+    def raw_chunked(self, wire_body, extra=b""):
+        with socket.create_connection(self.fixture.server.server_address, timeout=2) as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: fixture\r\n"
+                         b"Authorization: Bearer fixture\r\nTransfer-Encoding: chunked\r\n" + extra + b"\r\n" + wire_body)
+            received = bytearray()
+            while True:
+                try:
+                    piece = sock.recv(4096)
+                except ConnectionResetError:
+                    break
+                if not piece:
+                    break
+                received.extend(piece)
+            return bytes(received)
+
+    def test_chunked_json_reserves_exact_decoded_payload_bytes(self):
+        self.admission.ready.set()
+        body = self.raw_chunked(b'2\r\n{"\r\nB\r\nstream":fal\r\n3\r\nse}\r\n0\r\n\r\n')
+        self.assertIn(b"200 OK", body)
+        self.assertEqual(self.admission.calls[0][2], len(b'{"stream":false}'))
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+
+    def test_chunked_rejects_ambiguous_and_malformed_framing(self):
+        for wire_body, extra, code in (
+            (b"0\r\n\r\n", b"Content-Length: 5\r\n", b"ambiguous_body_framing"),
+            (b"+2\r\n{}\r\n0\r\n\r\n", b"", b"invalid_chunk_size"),
+            (b"2;ext=x\r\n{}\r\n0\r\n\r\n", b"", b"invalid_chunk_size"),
+            (b"2\r\n{}XX0\r\n\r\n", b"", b"invalid_chunk_terminator"),
+            (b"2\r\n{}\r\n0\r\nX: y\r\n\r\n", b"", b"unsupported_chunk_trailers"),
+            (b"0\r\n\r\n", b"", b"empty_body"),
+        ):
+            with self.subTest(code=code):
+                self.assertIn(code, self.raw_chunked(wire_body, extra))
+                self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+        self.assertEqual(self.admission.calls, [])
+
+    def test_chunked_rejects_oversize_and_budget_before_payload_read(self):
+        self.fixture.options["max_body"] = 32
+        self.assertIn(b"body_too_large", self.raw_chunked(b"1000\r\n"))
+        self.fixture.options["max_body"] = 4096
+        self.fixture.budget = IngressBudget(max_requests=2, max_bytes=8200)
+        self.assertIn(b"admission_full", self.raw_chunked(b"10\r\n"))
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+        self.assertEqual(self.admission.calls, [])
+
+    def test_chunked_stall_and_missing_terminator_never_submit_partial_json(self):
+        self.fixture.options["stall"] = 0.06
+        response = self.raw_chunked(b"2\r\n{}\r\n")
+        self.assertIn(b"request_body_stalled", response)
+        self.assertEqual(self.admission.calls, [])
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+
+    def test_chunked_stream_waits_with_heartbeat(self):
+        conn = http.client.HTTPConnection(*self.fixture.server.server_address, timeout=3)
+        self.fixture.clients.append(conn)
+        conn.request("POST", "/v1/chat/completions", body=iter((b'{"stream":', b'true}')),
+                     headers={"Authorization": "Bearer fixture"})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.readline(), b": keep-alive\n")
+        self.assertEqual(response.readline(), b"\n")
+        self.admission.ready.set()
+        self.assertIn(b"[DONE]", response.read())
+        self.fixture.infer.assert_called_once()
+        self.assertTrue(self.fixture.finished.wait(2))
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+
+    def test_chunk_size_trickle_consumes_absolute_deadline(self):
+        self.fixture.options["timeout"] = 0.18
+        self.fixture.options["stall"] = 0.1
+        with socket.create_connection(self.fixture.server.server_address, timeout=2) as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: fixture\r\n"
+                         b"Authorization: Bearer fixture\r\nTransfer-Encoding: chunked\r\n\r\n")
+            for _ in range(6):
+                time.sleep(0.045)
+                try:
+                    sock.sendall(b"1")
+                except OSError:
+                    break
+            data = bytearray()
+            while True:
+                try:
+                    piece = sock.recv(4096)
+                except ConnectionResetError:
+                    break
+                if not piece:
+                    break
+                data.extend(piece)
+        self.assertIn(b"request_deadline", data)
         self.assertEqual(self.admission.calls, [])
         self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
 
@@ -429,6 +558,106 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(budget.snapshot(), (0, 0))
 
 
+    def test_incremental_budget_growth_is_atomic_and_uses_original_token(self):
+        from concurrent.futures import ThreadPoolExecutor
+        budget = IngressBudget(max_requests=2, max_bytes=10)
+        first, second = budget.reserve(2), budget.reserve(2)
+        barrier = threading.Barrier(2)
+        def grow(token):
+            barrier.wait(timeout=2)
+            return budget.grow(token, 6)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(grow, token) for token in (first, second)]
+            self.assertEqual(sorted(f.result(timeout=3) for f in futures), [False, True])
+        self.assertEqual(budget.snapshot(), (2, 10))
+        budget.release(first)
+        budget.release(second)
+        with self.assertRaises(KeyError):
+            budget.grow(first, 1)
+        self.assertEqual(budget.snapshot(), (0, 0))
+
+
+class GuardedSocketTests(unittest.TestCase):
+    def setUp(self):
+        self.admission = FakeAdmission()
+        self.fixture = SocketFixture(SimpleNamespace(admission=self.admission),
+                                     guard=dict(timeout=0.35, max_header_bytes=256, stall=0.1),
+                                     max_connections=1)
+        self.addCleanup(self.fixture.close)
+
+    def raw(self):
+        return socket.create_connection(self.fixture.server.server_address, timeout=2)
+
+    def test_guarded_handler_reuses_parser_and_deadline(self):
+        self.admission.ready.set()
+        start = time.monotonic()
+        with self.raw() as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: fixture\r\n")
+            time.sleep(0.06)
+            sock.sendall(b"Authorization: Bearer fixture\r\nContent-Length: 2\r\n\r\n{}")
+            data = bytearray()
+            while piece := sock.recv(4096):
+                data.extend(piece)
+        self.assertIn(b"200 OK", data)
+        self.assertLess(self.admission.calls[0][3], start + 0.4)
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+
+    def test_header_budget_closes_without_body_or_admission(self):
+        with self.raw() as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nX-Large: " + b"x" * 512 + b"\r\n\r\n")
+            try:
+                self.assertEqual(sock.recv(4096), b"")
+            except ConnectionResetError:
+                pass
+        self.assertEqual(self.admission.calls, [])
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+
+    def test_header_trickle_cannot_reset_absolute_deadline(self):
+        with self.raw() as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nX-Slow: ")
+            for _ in range(8):
+                time.sleep(0.06)
+                try:
+                    sock.sendall(b"x")
+                except OSError:
+                    break
+            try:
+                self.assertEqual(sock.recv(4096), b"")
+            except ConnectionResetError:
+                pass
+        self.assertEqual(self.admission.calls, [])
+
+    def test_connection_limit_rejects_second_before_header_parse(self):
+        with self.raw() as first:
+            first.sendall(b"POST ")
+            # The only worker is waiting on the first request line.
+            end = time.monotonic() + 0.08
+            while time.monotonic() < end:
+                if not self.fixture.server.slots.acquire(blocking=False):
+                    break
+                self.fixture.server.slots.release()
+                time.sleep(0.001)
+            else:
+                self.fail("first connection did not reserve a worker")
+            with self.raw() as second:
+                try:
+                    self.assertEqual(second.recv(1), b"")
+                except ConnectionResetError:
+                    pass
+        self.assertEqual(self.admission.calls, [])
+
+    def test_expect_continue_refused_before_body(self):
+        with self.raw() as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: fixture\r\n"
+                         b"Authorization: Bearer fixture\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+            data = bytearray()
+            while piece := sock.recv(4096):
+                data.extend(piece)
+        self.assertIn(b"417", data)
+        self.assertNotIn(b"100 Continue", data)
+        self.assertEqual(self.admission.calls, [])
+
+
 class StrictSocketTests(unittest.TestCase):
     def setUp(self):
         from terminal.serve.lifecycle import Limits
@@ -451,10 +680,13 @@ class StrictSocketTests(unittest.TestCase):
         snap = self.path.snapshot()
         recovery = RecoveryEvidence(snap["incarnation"], seal, snap["engine_generation"], (scope("engine"), scope("vision")))
         self.assertEqual(self.path.reconcile_unloaded(recovery, manual_hold=False).code.value, "ok")
-        self.fixture = SocketFixture(self.path, strict=True)
+        self.fixture = self.make_fixture()
         self.addCleanup(self.fixture.close)
         self.mailbox = Queue(maxsize=1)
         self.fixture.offer.side_effect = self.mailbox.put_nowait
+
+    def make_fixture(self):
+        return SocketFixture(self.path, strict=True)
 
     def test_cold_load_dispatch_in_owned_thread_while_socket_heartbeats(self):
         self.path.transition(self.transition.UNLOCK)
@@ -492,6 +724,31 @@ class StrictSocketTests(unittest.TestCase):
         self.assertTrue(self.path.snapshot()["manual_hold"])
         self.fixture.offer.assert_not_called()
         self.fixture.infer.assert_not_called()
+
+
+class ExistingHandlerTests(StrictSocketTests):
+    def make_fixture(self):
+        from terminal.serve.server import make_handler, _ChunkedWriter
+        self.svc = SimpleNamespace(api_key="fixture", host_names={"fixture", "127.0.0.1", "localhost"},
+                                   allowed_hosts=[], trusted_origins=[], cors_origins=[])
+        return SocketFixture(self.path, strict=True, existing=(make_handler(self.svc), _ChunkedWriter),
+                             guard=dict(timeout=0.8, max_header_bytes=8192))
+
+    def test_existing_origin_denies_before_admission(self):
+        self.svc.api_key = None
+        response = self.fixture.request(headers={"Origin": "https://untrusted.invalid"}).getresponse()
+        self.assertEqual(response.status, 403)
+        response.read()
+        self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+        self.fixture.infer.assert_not_called()
+
+    def test_existing_auth_denies_before_admission(self):
+        response = self.fixture.request(auth=False).getresponse()
+        self.assertEqual(response.status, 401)
+        self.assertIn(b"authentication_error", response.read())
+        self.fixture.offer.assert_not_called()
+        self.fixture.infer.assert_not_called()
+        self.assertEqual(self.path.snapshot()["active_tickets"], 0)
 
 
 if __name__ == "__main__":

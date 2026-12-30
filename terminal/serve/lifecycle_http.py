@@ -3,7 +3,8 @@
 Call only from an already parsed HTTP handler. This module creates no listener,
 worker, production flag or native backend. The caller owns authentication,
 header deadlines, the bounded transition driver and the strict lifecycle path.
-Only fixed-length JSON is qualified here; reject other framing before reading.
+Fixed-length and strict chunked JSON are supported. The optional ingress
+header guard is for inactive handler qualification, not a production listener.
 The byte budget accounts for transport-owned input and a configured working
 allowance, not measured Python heap, tokenizer or native memory.
 """
@@ -53,6 +54,18 @@ class IngressBudget:
             self._bytes += size
             return token
 
+    def grow(self, token: object, size: int) -> bool:
+        """Reserve announced chunk bytes before reading them, atomically."""
+        if type(size) is not int or size <= 0:
+            raise ValueError("positive integer growth required")
+        with self._lock:
+            current = self._charges[token]
+            if self._bytes + size > self.max_bytes:
+                return False
+            self._charges[token] = current + size
+            self._bytes += size
+            return True
+
     def release(self, token: object) -> None:
         with self._lock:
             self._bytes -= self._charges.pop(token)
@@ -83,8 +96,10 @@ class HttpFailure(Exception):
 
 
 class Wire:
-    def __init__(self, handler, deadline, clock, stall):
+    def __init__(self, handler, deadline, clock, stall, chunk_writer=None):
         self.handler, self.deadline, self.clock, self.stall = handler, deadline, clock, stall
+        self.chunk_writer = chunk_writer
+        self.writer = None
         self.started = self.streaming = self.headers_complete = False
         handler.close_connection = True
 
@@ -112,20 +127,30 @@ class Wire:
         h.protocol_version = "HTTP/1.1"
         h.send_response(status)
         h.send_header("Content-Type", content_type)
-        h.send_header("Connection", "close")
+        if not hasattr(h, "_cors"):
+            h.send_header("Connection", "close")
         if streaming:
             h.send_header("Cache-Control", "no-cache")
             h.send_header("X-Accel-Buffering", "no")
             h.send_header("Transfer-Encoding", "chunked")
         else:
             h.send_header("Content-Length", str(size))
+        if hasattr(h, "_cors"):
+            h._cors()
         h.end_headers()
+        if streaming and self.chunk_writer is not None:
+            self.writer = self.chunk_writer(h.wfile)
         self.headers_complete = True
 
     def write(self, data, deadline=None):
         if not data:
             return
         self.bound(deadline)
+        if self.writer is not None:
+            if self.writer.write(data) != len(data):
+                raise ConnectionError("incomplete stream write")
+            self.writer.flush()
+            return
         if self.streaming:
             data = ("%x\r\n" % len(data)).encode("ascii") + data + b"\r\n"
         self.handler.connection.sendall(data)
@@ -133,7 +158,10 @@ class Wire:
     def finish(self, deadline=None):
         if self.streaming:
             self.bound(deadline)
-            self.handler.connection.sendall(b"0\r\n\r\n")
+            if self.writer is not None:
+                self.writer.finish()
+            else:
+                self.handler.connection.sendall(b"0\r\n\r\n")
 
     def error(self, protocol, failure):
         # The request deadline never extends for inference. Permit one short,
@@ -168,9 +196,14 @@ class Wire:
 
 def _body_size(handler, maximum):
     headers = handler.headers
-    if headers.get_all("Transfer-Encoding"):
-        raise HttpFailure(400, "unsupported_transfer_encoding")
+    encodings = headers.get_all("Transfer-Encoding") or []
     values = headers.get_all("Content-Length") or []
+    if encodings:
+        if values:
+            raise HttpFailure(400, "ambiguous_body_framing")
+        if len(encodings) != 1 or encodings[0].strip().lower() != "chunked":
+            raise HttpFailure(400, "unsupported_transfer_encoding")
+        return None
     if len(values) != 1 or not values[0].isascii() or not values[0].isdigit() or len(values[0]) > 10:
         raise HttpFailure(400, "invalid_content_length")
     size = int(values[0])
@@ -181,25 +214,66 @@ def _body_size(handler, maximum):
     return size
 
 
-def _read_body(wire, size, stopping):
+def _read_piece(wire, count, stopping):
+    if stopping():
+        raise HttpFailure(503, "server_draining")
+    wire.bound()
+    try:
+        piece = wire.handler.rfile.read1(count)
+    except TimeoutError as error:
+        if wire.clock() >= wire.deadline:
+            raise
+        raise HttpFailure(408, "request_body_stalled") from error
+    if not piece:
+        raise HttpFailure(400, "incomplete_request_body")
+    wire.bound()
+    return piece
+
+
+def _read_body(wire, size, stopping, data=None):
     # read1 returns after at most one underlying read, so slow trickles cannot
     # repeatedly restart a per-read timeout past the absolute deadline.
-    data = bytearray()
-    while len(data) < size:
-        if stopping():
-            raise HttpFailure(503, "server_draining")
-        wire.bound()
-        try:
-            piece = wire.handler.rfile.read1(min(65536, size - len(data)))
-        except TimeoutError as error:
-            if wire.clock() >= wire.deadline:
-                raise
-            raise HttpFailure(408, "request_body_stalled") from error
-        if not piece:
-            raise ConnectionError("incomplete request body")
-        data.extend(piece)
-    wire.bound()
+    if data is None:
+        data = bytearray()
+    target = len(data) + size
+    while len(data) < target:
+        data.extend(_read_piece(wire, min(65536, target - len(data)), stopping))
     return data
+
+
+def _read_chunked(wire, maximum, stopping, budget, token):
+    """Strict HTTP/1.1 chunked subset, with bounded framing and exact charges.
+
+    Extensions and nonempty trailers are deliberately unsupported here. No
+    partial body is returned on expiry. Charge each announced chunk before
+    reading payload bytes, and never allocate based on an unbounded size line.
+    """
+    data = bytearray()
+    for _ in range(4096):
+        line = bytearray()
+        while not line.endswith(b"\n"):
+            if len(line) >= 18:  # at most sixteen hexadecimal digits + CRLF
+                raise HttpFailure(400, "invalid_chunk_size")
+            line.extend(_read_piece(wire, 1, stopping))
+        digits = line[:-2]
+        if (not line.endswith(b"\r\n") or not digits
+                or any(c not in b"0123456789abcdefABCDEF" for c in digits)):
+            raise HttpFailure(400, "invalid_chunk_size")
+        size = int(digits, 16)
+        if size == 0:
+            if _read_body(wire, 2, stopping) != b"\r\n":
+                raise HttpFailure(400, "unsupported_chunk_trailers")
+            if not data:
+                raise HttpFailure(400, "empty_body")
+            return data
+        if len(data) + size > maximum:
+            raise HttpFailure(413, "body_too_large")
+        if not budget.grow(token, size):
+            raise HttpFailure(429, "admission_full")
+        _read_body(wire, size, stopping, data)
+        if _read_body(wire, 2, stopping) != b"\r\n":
+            raise HttpFailure(400, "invalid_chunk_terminator")
+    raise HttpFailure(400, "too_many_chunks")
 
 
 def _reject_json_constant(value):
@@ -226,6 +300,97 @@ def _check_retained_json(payload, allowance):
     visit(payload, 0)
 
 
+class HeaderLimitExceeded(OSError):
+    pass
+
+
+class HeaderReader:
+    """Bound the standard handler parser's readline calls, without reparsing HTTP.
+
+    This is a byte/deadline guard, not a connection manager. The caller must
+    cap accepted connections/workers before constructing the handler. Read-ahead
+    inside the buffered socket and kernel buffers are outside this count.
+    """
+
+    def __init__(self, raw, connection, *, deadline, clock, stall, maximum):
+        self.raw, self.connection = raw, connection
+        self.deadline, self.clock, self.stall = deadline, clock, stall
+        self.remaining = maximum
+        self.active = True
+
+    def readline(self, size=-1):
+        if not self.active:
+            return self.raw.readline(size)
+        line = bytearray()
+        while size < 0 or len(line) < size:
+            left = self.deadline - self.clock()
+            if left <= 0:
+                raise TimeoutError("header deadline expired")
+            if self.remaining <= 0:
+                raise HeaderLimitExceeded("header byte limit exceeded")
+            self.connection.settimeout(min(left, self.stall))
+            piece = self.raw.read1(1)
+            if not piece:
+                break
+            if self.clock() >= self.deadline:
+                raise TimeoutError("header deadline expired")
+            self.remaining -= 1
+            line.extend(piece)
+            if piece == b"\n":
+                break
+        return bytes(line)
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
+def guarded_handler(base, *, timeout, max_header_bytes, stall=0.25, clock=time.monotonic):
+    """Inactive test-harness subclass of the existing HTTP handler.
+
+    Reuse its request parser; never start a server here. The captured deadline
+    is handed unchanged to serve_request. Limit one request per connection.
+    Rejected or incomplete headers close without reading an untrusted body.
+    """
+    if type(max_header_bytes) is not int or max_header_bytes <= 0:
+        raise ValueError("positive header byte limit required")
+    if type(stall) not in (int, float) or not math.isfinite(stall) or not 0 < stall <= 1:
+        raise ValueError("bounded header stall required")
+
+    class Guarded(base):
+        def handle_one_request(self):
+            self.ingress_deadline = queue_deadline(clock=clock, timeout=timeout)
+            original = self.rfile
+            self.rfile = HeaderReader(original, self.connection, deadline=self.ingress_deadline,
+                                      clock=clock, stall=stall, maximum=max_header_bytes)
+            # The legacy handler's post-answer drain must not run after an
+            # incomplete header or after this transport owns the body.
+            self.body_read = True
+            try:
+                super().handle_one_request()
+            except HeaderLimitExceeded:
+                self.close_connection = True
+            finally:
+                self.rfile = original
+                self.close_connection = True
+
+        def parse_request(self):
+            try:
+                accepted = super().parse_request()
+                if accepted and self.headers.get_all("Expect"):
+                    self.send_error(417)
+                    return False
+                return accepted
+            finally:
+                self.rfile.active = False
+
+        def handle_expect_100(self):
+            # Do not solicit unreserved body bytes via an interim response.
+            self.send_error(417)
+            return False
+
+    return Guarded
+
+
 def serve_request(handler, path, budget: IngressBudget, **kwargs):
     """Only the composed strict path is supported outside boundary tests."""
     from .lifecycle_transitions import LifecycleTransitions
@@ -238,7 +403,8 @@ def serve_request(handler, path, budget: IngressBudget, **kwargs):
 def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_effects, infer,
                   stopping, timeout: float, max_body: int, working_allowance: int,
                   max_reply: int, clock=time.monotonic, stall: float = 0.25,
-                  heartbeat_interval: float = 10.0, poll_interval: float = 0.1):
+                  heartbeat_interval: float = 10.0, poll_interval: float = 0.1,
+                  ingress_deadline: float | None = None, chunk_writer=None):
     """Serve one request using a strict LifecycleTransitions instance.
 
     The application must authenticate and reuse existing per-key policy via
@@ -253,8 +419,10 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
     if any(type(n) not in (int, float) or not math.isfinite(n) or n <= 0
            for n in (stall, heartbeat_interval, poll_interval)) or stall > 1:
         raise ValueError("finite positive I/O intervals and bounded socket stall required")
-    deadline = queue_deadline(clock=clock, timeout=timeout)
-    wire = Wire(handler, deadline, clock, stall)
+    deadline = queue_deadline(clock=clock, timeout=timeout) if ingress_deadline is None else ingress_deadline
+    if type(deadline) not in (int, float) or not math.isfinite(deadline):
+        raise ValueError("finite ingress deadline required")
+    wire = Wire(handler, deadline, clock, stall, chunk_writer)
     protocol = ROUTES.get(handler.path.split("?", 1)[0])
     token = attempt = admitted = raw = payload = reply = None
     waiting_owned = invoked = completion_attempted = response_committed = terminal_proven = False
@@ -277,14 +445,19 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
             raise HttpFailure(401, "unauthorized")
         if stopping():
             raise HttpFailure(503, "server_draining")
+        wire.bound()
         size = _body_size(handler, max_body)
         # Reserve raw input plus explicit working/response allowances before read.
         # The retained JSON estimate is checked below; transient decoder and
         # backend allocations are not measured by this transport budget.
-        token = budget.reserve(size + working_allowance + max_reply)
+        token = budget.reserve((size or 0) + working_allowance + max_reply)
         if token is None:
             raise HttpFailure(429, "admission_full")
-        raw = _read_body(wire, size, stopping)
+        if size is None:
+            raw = _read_chunked(wire, max_body, stopping, budget, token)
+            size = len(raw)
+        else:
+            raw = _read_body(wire, size, stopping)
         try:
             payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         except (ValueError, UnicodeError, RecursionError):
