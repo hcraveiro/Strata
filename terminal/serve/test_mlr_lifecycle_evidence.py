@@ -163,6 +163,24 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
         self.assertIs(c.recovery, RecoveryState.FENCED)
 
 
+    def test_teardown_never_created_cannot_replace_previously_ready_process(self):
+        from terminal.serve.lifecycle import ProcessObservation, RecoveryState, ResultCode
+        from terminal.serve.lifecycle_executor import EffectExecutor
+        c = self.make()
+        self.reconcile(c, self.recover(c))
+        c.unlock()
+        spawn = c.load().effects[0]
+        runner = EffectExecutor(c, lambda e: EffectEvidence(e, True,
+                                  (ready("engine"), released("vision"))))
+        self.assertIs(runner.execute(spawn).completion.code, ResultCode.OK)
+        engine, vision = c.lock_drain_unload().effects
+        forged = EffectExecutor(c, lambda e: EffectEvidence(e, True,
+                                  (replace(released(e.resource), processes=ProcessObservation.NEVER_CREATED),)))
+        result = forged.execute(engine)
+        self.assertIs(result.completion.code, ResultCode.UNCERTAIN)
+        self.assertIs(c.recovery, RecoveryState.FENCED)
+        self.assertFalse(forged.execute(vision).dispatched)
+
     def test_teardown_rejects_different_scope_identity(self):
         from terminal.serve.lifecycle import RecoveryState, ResultCode
         from terminal.serve.lifecycle_executor import EffectExecutor
@@ -178,6 +196,24 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
         self.assertIs(runner.execute(engine).completion.code, ResultCode.UNCERTAIN)
         self.assertIs(c.recovery, RecoveryState.FENCED)
         self.assertFalse(runner.execute(vision).dispatched)
+
+    def test_recovery_rejects_never_created_for_previously_ready_scope(self):
+        from terminal.serve.lifecycle import ProcessObservation, ResultCode
+        from terminal.serve.lifecycle_executor import EffectExecutor
+        c = self.make()
+        self.reconcile(c, self.recover(c))
+        c.unlock()
+        spawn = c.load().effects[0]
+        outcome = EffectEvidence(spawn, True, (ready("engine"), released("vision")))
+        self.assertIs(EffectExecutor(c, lambda _: outcome).execute(spawn).completion.code, ResultCode.OK)
+        c.report_effect_uncertain(spawn)
+        owner = c.begin_effect_recovery()
+        seal = c.seal_effect_recovery(owner)
+        recovery = RecoveryEvidence(c.incarnation, seal, c.engine_generation, (
+            replace(released("engine"), processes=ProcessObservation.NEVER_CREATED),
+            released("vision"),
+        ))
+        self.assertIs(self.reconcile(c, recovery).code, ResultCode.REFUSED)
 
     def test_strict_recovery_requires_all_scopes_and_new_generation(self):
         from terminal.serve.lifecycle import ResultCode

@@ -16,7 +16,7 @@ from typing import Callable
 from uuid import uuid4
 
 from .lifecycle_evidence import (
-    EffectEvidence, RecoveryEvidence, classify_effect, verified_unloaded_recovery,
+    EffectEvidence, ProcessObservation, RecoveryEvidence, classify_effect, verified_unloaded_recovery,
 )
 
 
@@ -257,6 +257,7 @@ class LifecycleCoordinator:
         self._managed_dispatch = False
         self._physical_evidence_required = False
         self._physical_scopes: dict[str, str] = {}
+        self._physical_processes: dict[str, ProcessObservation] = {}
         self._unmanaged_grant_issued = False
         self._invocations: dict[object, Effect] = {}
         self._invocation_grants: set[object] = set()
@@ -839,7 +840,16 @@ class LifecycleCoordinator:
         if classify_effect(effect, evidence) != (success, resource_flag):
             return False
         if self._physical_evidence_required and effect.kind == "teardown":
-            return self._physical_scopes.get(effect.resource) == evidence.observations[0].scope_identity
+            observation = evidence.observations[0]
+            prior_process = self._physical_processes.get(effect.resource)
+            if prior_process is ProcessObservation.READY or prior_process is ProcessObservation.TERMINATED:
+                process_consistent = observation.processes is ProcessObservation.TERMINATED
+            elif prior_process is ProcessObservation.NEVER_CREATED:
+                process_consistent = observation.processes is ProcessObservation.NEVER_CREATED
+            else:
+                process_consistent = False
+            return (self._physical_scopes.get(effect.resource) == observation.scope_identity
+                    and process_consistent)
         return True
 
     def spawn_complete(self, effect: Effect, *, success: bool, resource_acquired: bool,
@@ -877,6 +887,8 @@ class LifecycleCoordinator:
             if self._physical_evidence_required:
                 self._physical_scopes = {observation.resource: observation.scope_identity
                                          for observation in evidence.observations}
+                self._physical_processes = {observation.resource: observation.processes
+                                            for observation in evidence.observations}
             return self._finish_operation_locked(op, ResultCode.OK, "model loaded; admission follows current fences")
 
     def report_effect_uncertain(self, effect: Effect) -> Result:
@@ -1133,6 +1145,7 @@ class LifecycleCoordinator:
             self.resource = ResourceState.NOT_OWNED
             self.engine_generation += 1
             self._physical_scopes.clear()
+            self._physical_processes.clear()
             self.manual_hold = self.manual_hold or original_kind == "lock_drain_unload"
             base = self._finish_operation_locked(op, ResultCode.OK,
                                                  "locked, drained, and unloaded" if self.manual_hold else "unloaded")
@@ -1245,8 +1258,14 @@ class LifecycleCoordinator:
                                                          generation=self.engine_generation)):
                     return self._result(ResultCode.REFUSED, "recovery requires current full unloaded evidence and a new generation")
                 if any(self._physical_scopes.get(observation.resource, observation.scope_identity)
-                       != observation.scope_identity for observation in recovery_evidence.observations):
-                    return self._result(ResultCode.REFUSED, "recovery scope identity mismatch")
+                       != observation.scope_identity
+                       or (observation.resource in self._physical_processes
+                           and ((self._physical_processes[observation.resource] is ProcessObservation.NEVER_CREATED
+                                 and observation.processes is not ProcessObservation.NEVER_CREATED)
+                                or (self._physical_processes[observation.resource] is not ProcessObservation.NEVER_CREATED
+                                    and observation.processes is not ProcessObservation.TERMINATED)))
+                       for observation in recovery_evidence.observations):
+                    return self._result(ResultCode.REFUSED, "recovery scope or process lifecycle evidence mismatch")
             elif recovery_evidence is not None:
                 return self._result(ResultCode.REFUSED, "unexpected strict recovery evidence")
             if type(engine_generation) is not int or engine_generation < self.engine_generation:
@@ -1346,6 +1365,7 @@ class LifecycleCoordinator:
             self.recovery = recovery
             self.engine_generation = engine_generation
             self._physical_scopes.clear()
+            self._physical_processes.clear()
             self._recovery_owner = None
             self._recovery_seal = None
             return self._progress_demand_locked("snapshot reconciled")
