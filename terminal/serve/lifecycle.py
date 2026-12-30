@@ -1077,9 +1077,14 @@ class LifecycleCoordinator:
         self._reserve_teardown_effects(op)
         return self._result(ResultCode.PENDING, "teardown effects reserved", effects=tuple(op.effects.values()), op=op)
 
-    def drain_progress(self) -> Result:
+    def drain_progress(self, operation_id: str | None = None) -> Result:
         with self._lock:
             op = self.operation
+            if self._recovery_owner is not None:
+                return self._result(ResultCode.REFUSED, "effect recovery is closed", operation_id=operation_id)
+            if self._physical_evidence_required or operation_id is not None:
+                if not self._valid_id(operation_id) or op is None or op.operation_id != operation_id:
+                    return self._result(ResultCode.STALE, "drain operation is no longer current", operation_id=operation_id)
             if op is None or op.kind != "lock_drain_unload" or op.phase is not OperationPhase.DRAINING:
                 return self._result(ResultCode.CONFLICT, "no combined drain is active")
             if self.in_flight:

@@ -1,0 +1,330 @@
+"""One-pass batch and strict offline end-to-end transition tests."""
+
+from dataclasses import dataclass, replace
+from enum import Enum
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+
+from terminal.serve.lifecycle_transitions import LifecycleTransitions, Transition, _dispatch_reserved
+
+
+class Code(Enum):
+    OK = "ok"
+    PENDING = "pending"
+    CONFLICT = "conflict"
+    UNCERTAIN = "uncertain"
+
+
+@dataclass(frozen=True)
+class Reservation:
+    kind: str = "spawn"
+    operation_id: str = "instance:op:1"
+    generation: int = 0
+    resource: str | None = None
+
+
+def result(code, effects=(), operation_id="instance:op:1", follow_up_operation_id=None):
+    return SimpleNamespace(code=code, effects=effects, operation_id=operation_id,
+                           follow_up_operation_id=follow_up_operation_id)
+
+
+def report(code, *, dispatched=True, effects=(), operation_id="instance:op:1"):
+    return SimpleNamespace(dispatched=dispatched, completion=result(code, effects, operation_id))
+
+
+class BatchContractTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = Reservation(kind="teardown", resource="engine")
+        self.vision = replace(self.engine, resource="vision")
+        self.batch = result(Code.PENDING, (self.engine, self.vision))
+
+    def test_empty_batch_preserves_original_result(self):
+        source = result(Code.CONFLICT)
+        execute = Mock()
+        outcome = _dispatch_reserved(source, execute)
+        self.assertIs(outcome.source, source)
+        self.assertEqual(outcome.reports, ())
+        self.assertEqual(outcome.unattempted, ())
+        execute.assert_not_called()
+
+    def test_two_effects_and_follow_up_are_not_automatically_replayed(self):
+        follow = Reservation(operation_id="instance:op:2", generation=1)
+        first = report(Code.PENDING)
+        second = report(Code.OK, effects=(follow,))
+        execute = Mock(side_effect=(first, second))
+        outcome = _dispatch_reserved(self.batch, execute)
+        self.assertIs(outcome.source, self.batch)
+        self.assertEqual(outcome.reports, (first, second))
+        self.assertEqual(outcome.unattempted, ())
+        self.assertEqual([call.args for call in execute.call_args_list], [(self.engine,), (self.vision,)])
+        self.assertEqual(outcome.reports[-1].completion.effects, (follow,))
+
+    def test_refused_or_uncertain_first_effect_stops_batch(self):
+        for first in (report(Code.CONFLICT, dispatched=False), report(Code.UNCERTAIN),
+                      report(Code.OK), report(Code.PENDING, operation_id="other"),
+                      SimpleNamespace(dispatched=True, completion=None)):
+            with self.subTest(first=first):
+                execute = Mock(return_value=first)
+                outcome = _dispatch_reserved(self.batch, execute)
+                self.assertEqual(outcome.reports, (first,))
+                self.assertEqual(outcome.unattempted, (self.vision,))
+                execute.assert_called_once_with(self.engine)
+
+    def test_invalid_batch_rejected_before_any_dispatch(self):
+        for source in (result(Code.CONFLICT, self.batch.effects),
+                       result(Code.PENDING, (self.engine, self.engine)),
+                       result(Code.PENDING, (self.vision, self.engine)),
+                       result(Code.PENDING, (self.engine, replace(self.vision, generation=2))),
+                       result(Code.PENDING, (self.engine, replace(self.vision, operation_id="other"))),
+                       result(Code.PENDING, (self.engine, self.vision, self.engine)),
+                       result(Code.PENDING, (Reservation(resource="engine"),))):
+            with self.subTest(source=source):
+                execute = Mock()
+                with self.assertRaises(ValueError):
+                    _dispatch_reserved(source, execute)
+                execute.assert_not_called()
+
+    def test_follow_up_reservation_uses_follow_up_operation_id(self):
+        spawn = Reservation(operation_id="instance:op:2", generation=1)
+        source = result(Code.OK, (spawn,), follow_up_operation_id=spawn.operation_id)
+        execute = Mock(return_value=report(Code.OK, operation_id=spawn.operation_id))
+        outcome = _dispatch_reserved(source, execute)
+        self.assertIs(outcome.source, source)
+        execute.assert_called_once_with(spawn)
+
+    def test_backend_exception_is_not_retried_or_hidden(self):
+        execute = Mock(side_effect=RuntimeError("unknown dispatch outcome"))
+        with self.assertRaisesRegex(RuntimeError, "unknown dispatch outcome"):
+            _dispatch_reserved(self.batch, execute)
+        execute.assert_called_once_with(self.engine)
+
+
+class StrictTransitionTests(unittest.TestCase):
+    def setUp(self):
+        from terminal.serve.lifecycle import Limits, ResultCode
+        from terminal.serve.lifecycle_evidence import EffectEvidence, OwnershipObservation, ProcessObservation, ScopeObservation
+        self.code = ResultCode
+        self.evidence = EffectEvidence
+        self.ownership = OwnershipObservation
+        self.process = ProcessObservation
+        self.observation = ScopeObservation
+        self.now = 10.0
+        self.backend = Mock(side_effect=self.observe)
+        self.path = LifecycleTransitions(limits=Limits(4, 20), clock=lambda: self.now, backend=self.backend)
+
+    def scope(self, resource, ready=False):
+        return self.observation(resource, resource + "-scope", self.process.READY if ready else self.process.TERMINATED,
+                                self.ownership.OWNED if ready else self.ownership.RELEASED, True)
+
+    def observe(self, effect):
+        observations = (self.scope("engine", True), self.scope("vision")) if effect.kind == "spawn" else (self.scope(effect.resource),)
+        return self.evidence(effect, True, observations)
+
+    def recovery_evidence(self):
+        from terminal.serve.lifecycle_evidence import RecoveryEvidence
+        owner = self.path.begin_recovery()
+        seal = self.path.seal_recovery(owner)
+        snapshot = self.path.snapshot()
+        return RecoveryEvidence(snapshot["incarnation"], seal, snapshot["engine_generation"],
+                                (self.scope("engine"), self.scope("vision")))
+
+    def recover(self):
+        evidence = self.recovery_evidence()
+        result = self.path.reconcile_unloaded(evidence, manual_hold=False)
+        self.assertIs(result.code, self.code.OK)
+        return result
+
+    def unlocked(self):
+        self.recover()
+        result = self.path.transition(Transition.UNLOCK)
+        self.assertIs(result.code, self.code.OK)
+        return result
+
+    def loaded(self):
+        self.unlocked()
+        result = self.path.transition(Transition.LOAD)
+        self.assertIs(result.code, self.code.PENDING)
+        report = self.path.dispatch(result).reports[-1]
+        self.assertIs(report.completion.code, self.code.OK)
+        return result
+
+    def test_fenced_startup_recovery_and_empty_unlock(self):
+        self.assertIs(self.path.transition(Transition.UNLOCK).code, self.code.REFUSED)
+        self.assertIs(self.path.transition(Transition.LOAD).code, self.code.REFUSED)
+        result = self.unlocked()
+        self.assertEqual(result.effects, ())
+        self.assertFalse(self.path.snapshot()["manual_hold"])
+        self.backend.assert_not_called()
+
+    def test_hold_queue_cancel_expire_and_single_demand_load(self):
+        self.recover()
+        first = self.path.admission.submit("first", 1, 30)
+        cancelled = self.path.admission.submit("cancelled", 1, 30)
+        self.path.admission.submit("expired", 1, 11)
+        self.assertIs(self.path.admission.cancel(cancelled.attempt).code, self.code.OK)
+        self.now = 12.0
+        self.path.expire()
+        self.assertEqual(self.path.snapshot()["queued"], 1)
+        self.assertIs(self.path.transition(Transition.LOAD).code, self.code.REFUSED)
+        unlocked = self.path.transition(Transition.UNLOCK)
+        self.assertEqual(len(unlocked.effects), 1)
+        duplicate = self.path.transition(Transition.LOAD)
+        self.assertEqual(duplicate.operation_id, unlocked.operation_id)
+        self.assertEqual(duplicate.effects, ())
+        self.assertIs(self.path.dispatch(unlocked).reports[-1].completion.code, self.code.OK)
+        self.backend.assert_called_once_with(unlocked.effects[0])
+        self.assertEqual(self.path.admission.admit_next().admitted.attempt, first.attempt)
+
+    def test_explicit_lock_and_unload_keep_waiting_demand_parked(self):
+        self.loaded()
+        self.assertIs(self.path.transition(Transition.LOCK).code, self.code.OK)
+        waiting = self.path.admission.submit("waiting", 1, 30)
+        self.assertIsNone(waiting.admitted)
+        self.assertIs(self.path.admission.admit_next().result.code, self.code.REFUSED)
+        unload = self.path.transition(Transition.UNLOAD)
+        reports = self.path.dispatch(unload).reports
+        self.assertIs(reports[-1].completion.code, self.code.OK)
+        self.assertEqual(reports[-1].completion.effects, ())
+        self.assertTrue(self.path.snapshot()["manual_hold"])
+        self.assertEqual(self.path.snapshot()["queued"], 1)
+        unlocked = self.path.transition(Transition.UNLOCK)
+        self.assertEqual(len(unlocked.effects), 1)
+        self.assertIs(self.path.dispatch(unlocked).reports[0].completion.code, self.code.OK)
+        self.assertEqual(self.path.admission.admit_next().admitted.attempt, waiting.attempt)
+
+    def test_failed_spawn_requires_recovery_without_replaying_demand(self):
+        self.unlocked()
+        waiting = self.path.admission.submit("waiting", 1, 30)
+        self.backend.side_effect = lambda e: self.evidence(e, False, (self.scope("engine"), self.scope("vision")))
+        report = self.path.dispatch(waiting.result).reports[0]
+        self.assertIs(report.completion.code, self.code.FAILED)
+        self.assertIs(self.path.transition(Transition.LOAD).code, self.code.REFUSED)
+        self.assertFalse(self.path.dispatch(waiting.result).reports[0].dispatched)
+        self.assertEqual(self.path.snapshot()["queued"], 1)
+        self.backend.assert_called_once_with(waiting.result.effects[0])
+
+    def test_recovery_requires_terminal_ticket_evidence_and_blocks_drain(self):
+        from terminal.serve.lifecycle import TerminalTicketEvidence, TicketState
+        self.loaded()
+        live = self.path.admission.submit("live", 1, 30).admitted
+        combined = self.path.transition(Transition.LOCK_DRAIN_UNLOAD)
+        evidence = self.recovery_evidence()
+        self.assertIs(self.path.drain_progress(combined.operation_id).code, self.code.REFUSED)
+        self.assertIs(self.path.reconcile_unloaded(evidence, manual_hold=False).code, self.code.REFUSED)
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        terminal = TerminalTicketEvidence(live.attempt.ticket_id, live.attempt.execution_id, live.generation,
+                                          TicketState.CANCELLED, True)
+        self.assertIs(self.path.reconcile_unloaded(evidence, manual_hold=False,
+                                                   terminal_tickets=(terminal,)).code, self.code.OK)
+        self.assertTrue(self.path.snapshot()["manual_hold"])
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+        self.backend.assert_called_once()
+
+    def test_duplicate_effect_cannot_dispatch_again(self):
+        reservation = self.loaded()
+        report = self.path.dispatch(reservation).reports[0]
+        self.assertFalse(report.dispatched)
+        self.backend.assert_called_once_with(reservation.effects[0])
+
+    def test_combined_drain_waits_for_exact_admitted_completion(self):
+        from terminal.serve.lifecycle import ResourceState
+        self.loaded()
+        admitted = self.path.admission.submit("live", 1, 30).admitted
+        combined = self.path.transition(Transition.LOCK_DRAIN_UNLOAD)
+        self.assertIs(combined.code, self.code.PENDING)
+        self.assertEqual(combined.effects, ())
+        self.assertIs(self.path.drain_progress("old:op:1").code, self.code.STALE)
+        self.assertIs(self.path.admission.cancel(admitted.attempt).code, self.code.PENDING)
+        self.assertEqual(self.path.admission.pending_cancellations(), (admitted.attempt,))
+        waiting = self.path.drain_progress(combined.operation_id)
+        self.assertIs(waiting.code, self.code.PENDING)
+        self.assertEqual(waiting.effects, ())
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.path.admission.complete(admitted, physical_finished=True, success=False, cancelled=True)
+        reservation = self.path.drain_progress(combined.operation_id)
+        self.assertEqual(len(reservation.effects), 2)
+        reports = self.path.dispatch(reservation).reports
+        self.assertEqual([r.completion.code for r in reports], [self.code.PENDING, self.code.OK])
+        self.assertIs(self.path.snapshot()["resource"], ResourceState.NOT_OWNED)
+        self.assertTrue(self.path.snapshot()["manual_hold"])
+        self.assertEqual(self.path.operation_result(combined.operation_id).operation_id, combined.operation_id)
+
+    def test_drain_timeout_retains_hold_and_admitted_capacity(self):
+        self.loaded()
+        live = self.path.admission.submit("live", 1, 11).admitted
+        combined = self.path.transition(Transition.LOCK_DRAIN_UNLOAD)
+        self.now = 12.0
+        self.path.expire()
+        self.assertEqual(self.path.admission.pending_cancellations(), (live.attempt,))
+        self.assertIs(self.path.timeout(combined.operation_id).code, self.code.FAILED)
+        self.assertTrue(self.path.snapshot()["manual_hold"])
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assertIs(self.path.drain_progress(combined.operation_id).code, self.code.STALE)
+        self.assertEqual(self.backend.call_count, 1)
+
+    def test_unload_follow_up_is_separate_operation(self):
+        self.loaded()
+        live = self.path.admission.submit("live", 1, 30).admitted
+        waiting = self.path.admission.submit("waiting", 1, 30)
+        self.path.admission.complete(live, physical_finished=True, success=True)
+        unload = self.path.transition(Transition.UNLOAD)
+        dispatched = self.path.dispatch(unload)
+        final = dispatched.reports[-1].completion
+        self.assertIs(final.code, self.code.OK)
+        self.assertEqual(final.operation_id, unload.operation_id)
+        self.assertNotEqual(final.follow_up_operation_id, final.operation_id)
+        self.assertEqual(len(final.effects), 1)
+        self.assertEqual(self.backend.call_count, 3)
+        self.assertIs(self.path.dispatch(final).reports[0].completion.code, self.code.OK)
+        self.assertEqual(self.path.admission.admit_next().admitted.attempt, waiting.attempt)
+
+    def test_partial_teardown_fences_and_stops_before_second_effect(self):
+        from terminal.serve.lifecycle import ResourceState
+        self.loaded()
+        self.backend.side_effect = lambda e: self.evidence(e, True, (replace(self.scope(e.resource), complete_scope=False),))
+        unload = self.path.transition(Transition.LOCK_DRAIN_UNLOAD)
+        report = self.path.dispatch(unload)
+        self.assertEqual(len(report.reports), 1)
+        self.assertEqual(report.unattempted, (unload.effects[1],))
+        self.assertIs(report.reports[0].completion.code, self.code.UNCERTAIN)
+        self.assertIs(self.path.snapshot()["resource"], ResourceState.UNKNOWN)
+        self.assertFalse(self.path.dispatch_effect(report.unattempted[0]).dispatched)
+        self.assertIs(self.path.transition(Transition.UNLOCK).code, self.code.REFUSED)
+        self.recover()
+        self.assertTrue(self.path.snapshot()["manual_hold"])
+
+    def test_timeout_before_authorization_and_late_completion_no_replay(self):
+        self.unlocked()
+        first = self.path.transition(Transition.LOAD)
+        self.assertIs(self.path.timeout(first.operation_id).code, self.code.FAILED)
+        self.assertFalse(self.path.dispatch(first).reports[0].dispatched)
+        self.backend.assert_not_called()
+        second = self.path.transition(Transition.LOAD)
+        def late(effect):
+            self.assertIs(self.path.timeout(effect.operation_id).code, self.code.UNCERTAIN)
+            return self.observe(effect)
+        self.backend.side_effect = late
+        report = self.path.dispatch(second).reports[0]
+        self.assertTrue(report.dispatched)
+        self.assertIn(report.completion.code, (self.code.STALE, self.code.UNCERTAIN))
+        self.assertFalse(self.path.dispatch(second).reports[0].dispatched)
+        self.backend.assert_called_once_with(second.effects[0])
+        self.assertIs(self.path.transition(Transition.UNLOCK).code, self.code.REFUSED)
+
+    def test_recovery_seal_cannot_be_reused_and_fences_control_demand(self):
+        from terminal.serve.lifecycle import Fence
+        evidence = self.recovery_evidence()
+        self.assertIs(self.path.reconcile_unloaded(evidence, manual_hold=False).code, self.code.OK)
+        self.assertIs(self.path.reconcile_unloaded(evidence, manual_hold=False).code, self.code.REFUSED)
+        self.path.set_fences(Fence(thermal_ok=False))
+        self.path.admission.submit("wait", 1, 30)
+        self.assertEqual(self.path.transition(Transition.UNLOCK).effects, ())
+        self.assertEqual(self.path.transition(Transition.LOAD).effects, ())
+        result = self.path.set_fences(Fence())
+        self.assertEqual(len(result.effects), 1)
+        self.assertIs(self.path.dispatch(result).reports[0].completion.code, self.code.OK)
+
+
+if __name__ == "__main__":
+    unittest.main()
