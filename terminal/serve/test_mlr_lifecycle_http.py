@@ -21,6 +21,7 @@ class Code(Enum):
     PENDING = "pending"
     FULL = "full"
     CONFLICT = "conflict"
+    REFUSED = "refused"
 
 
 @dataclass(frozen=True)
@@ -218,6 +219,8 @@ class HttpSocketTests(unittest.TestCase):
         self.assertEqual(self.read(body=b"not-json")[0], 400)
         self.assertEqual(self.read(body=b"[]")[0], 400)
         self.assertEqual(self.read(body=b'{"stream":1}')[0], 400)
+        self.assertEqual(self.read(body=b'{"value":NaN}')[0], 400)
+        self.assertEqual(self.read(body='{"stream": false}'.encode("utf-16"))[0], 400)
         self.assertEqual(self.admission.calls, [])
         self.assertTrue(self.fixture.finished.wait(2))
         self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
@@ -316,6 +319,38 @@ class HttpSocketTests(unittest.TestCase):
         self.assertTrue(self.admission.calls[-1][2]["uncertain"])
         self.assertFalse(self.admission.calls[-1][2]["physical_finished"])
         self.fixture.infer.assert_called_once()
+
+    def test_expiry_during_submit_is_reported_as_request_deadline(self):
+        now = [10.0]
+        self.fixture.options["timeout"] = 1.0
+        self.fixture.options["clock"] = lambda: now[0]
+        def expire_at_submit(ticket_id, size, deadline):
+            now[0] = 11.1
+            return decision(Code.REFUSED)
+        self.admission.submit = expire_at_submit
+        status, body = self.read()
+        self.assertEqual(status, 429)
+        self.assertIn(b"request_deadline", body)
+        self.assertNotIn(b"admission_refused", body)
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+
+    def test_body_stall_before_absolute_deadline_is_not_reported_as_deadline(self):
+        self.fixture.options["timeout"] = 1.0
+        self.fixture.options["stall"] = 0.1
+        with socket.create_connection(self.fixture.server.server_address, timeout=2) as sock:
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: fixture\r\n"
+                         b"Authorization: Bearer fixture\r\nContent-Length: 100\r\n\r\n")
+            response = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+        self.assertIn(b"408", response)
+        self.assertIn(b"request_body_stalled", response)
+        self.assertNotIn(b"request_deadline", response)
+        self.assertEqual(self.admission.calls, [])
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
 
     def test_slow_body_consumes_same_absolute_deadline(self):
         self.fixture.options["timeout"] = 0.18

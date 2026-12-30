@@ -189,12 +189,21 @@ def _read_body(wire, size, stopping):
         if stopping():
             raise HttpFailure(503, "server_draining")
         wire.bound()
-        piece = wire.handler.rfile.read1(min(65536, size - len(data)))
+        try:
+            piece = wire.handler.rfile.read1(min(65536, size - len(data)))
+        except TimeoutError as error:
+            if wire.clock() >= wire.deadline:
+                raise
+            raise HttpFailure(408, "request_body_stalled") from error
         if not piece:
             raise ConnectionError("incomplete request body")
         data.extend(piece)
     wire.bound()
     return data
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"non-standard JSON constant: {value}")
 
 
 def _check_retained_json(payload, allowance):
@@ -277,7 +286,7 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
             raise HttpFailure(429, "admission_full")
         raw = _read_body(wire, size, stopping)
         try:
-            payload = json.loads(raw)
+            payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         except (ValueError, UnicodeError, RecursionError):
             raise HttpFailure(400, "invalid_json") from None
         if not isinstance(payload, dict) or type(payload.get("stream", False)) is not bool:
@@ -295,6 +304,8 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
         if status not in ("ok", "pending"):
             if candidate is not None or decision.admitted is not None:
                 raise HttpFailure(503, "invalid_admission")
+            if clock() >= deadline:
+                raise HttpFailure(429, "request_deadline")
             raise HttpFailure(429 if status == "full" else 503, "admission_refused")
         if candidate is None or candidate.ticket_id != ticket_id:
             raise HttpFailure(503, "invalid_admission")
@@ -364,6 +375,9 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
     except TimeoutError:
         if invoked and not terminal_proven:
             failure = HttpFailure(503, "uncertain_inference")
+        elif clock() < deadline:
+            failure = HttpFailure(504 if invoked else 503,
+                                  "response_write_stalled" if invoked else "transport_io_stalled")
         elif invoked:
             failure = HttpFailure(504, "request_deadline_after_inference")
         else:
