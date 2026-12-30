@@ -118,6 +118,8 @@ class SocketFixture:
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        # Let server_close join request workers instead of abandoning daemon threads.
+        self.server.daemon_threads = False
         self.thread = threading.Thread(target=lambda: self.server.serve_forever(poll_interval=0.01))
         self.thread.start()
         self.clients = []
