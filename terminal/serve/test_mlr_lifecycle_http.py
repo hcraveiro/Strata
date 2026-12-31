@@ -14,7 +14,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from .lifecycle_http import HeaderReader, IngressBudget, InferenceReply, guarded_handler, serve_request, serve_existing_request, _serve_request
+from .lifecycle_http import (HeaderReader, IngressBudget, InferenceReply, StreamEnd, StreamSource,
+                             guarded_handler, serve_request, serve_existing_request, _serve_request)
 
 
 class Code(Enum):
@@ -690,6 +691,276 @@ class GuardedSocketTests(unittest.TestCase):
         self.assertEqual(self.admission.calls, [])
 
 
+class IncrementalSocketTests(unittest.TestCase):
+    def setUp(self):
+        from .frontend import Event, ToolCall
+        self.Event, self.ToolCall = Event, ToolCall
+        self.admission = FakeAdmission()
+        self.admission.ready.set()
+        self.fixture = SocketFixture(SimpleNamespace(admission=self.admission))
+        self.fixture.options.update(timeout=3.0, max_reply=24000)
+        self.closed = threading.Event()
+        self.addCleanup(self.fixture.close)
+
+    def use_source(self, produce):
+        def infer(protocol, payload, admitted, deadline, stopped):
+            def events():
+                try:
+                    yield from produce(admitted, stopped)
+                finally:
+                    self.closed.set()
+            return StreamSource("fixture-model", 8, {}, events())
+        self.infer_stream = Mock(side_effect=infer)
+        self.fixture.options["infer_stream"] = self.infer_stream
+
+    @staticmethod
+    def end(admitted, *, success=True, finish="stop"):
+        return StreamEnd(admitted, True, success, {"finish": finish, "completion_tokens": 3,
+                                                   "prompt_tokens": 8, "reused": 2, "reasoning_tokens": 1})
+
+    @staticmethod
+    def items(body):
+        return [json.loads(line[6:]) for line in body.splitlines()
+                if line.startswith(b"data: ") and line != b"data: [DONE]"]
+
+    def read(self, **kw):
+        response = self.fixture.request(stream=True, **kw).getresponse()
+        self.assertEqual(response.status, 200)
+        return response.read()
+
+    def assert_completion(self, physical, success):
+        self.assertTrue(self.fixture.finished.wait(2))
+        self.assertTrue(self.closed.is_set())
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+        self.fixture.infer.assert_not_called()
+        self.infer_stream.assert_called_once()
+        completions = [c for c in self.admission.calls if c[0] == "complete"]
+        self.assertEqual(len(completions), 1)
+        self.assertIs(completions[0][2]["physical_finished"], physical)
+        self.assertIs(completions[0][2]["success"], success)
+        self.assertIs(completions[0][2]["uncertain"], not physical)
+        self.assertEqual(completions[0][1].attempt, self.admission.calls[0][1])
+
+    def test_chat_delta_arrives_before_terminal_receipt_and_usage(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def produce(admitted, stopped):
+            yield self.Event("content", "first")
+            if not release.wait(2):
+                raise TimeoutError("test release")
+            yield self.Event("content", "second")
+            yield self.end(admitted)
+        self.use_source(produce)
+        response = self.fixture.request(stream=True, body=json.dumps(
+            {"stream": True, "stream_options": {"include_usage": True}}).encode()).getresponse()
+        self.assertEqual(response.status, 200)
+        first = bytearray()
+        try:
+            for _ in range(12):
+                line = response.readline()
+                self.assertTrue(line)
+                first.extend(line)
+                if b'"content": "first"' in line:
+                    break
+            self.assertIn(b'"content": "first"', first)
+            self.assertFalse(any(c[0] == "complete" for c in self.admission.calls))
+        finally:
+            release.set()
+        body = bytes(first) + response.read()
+        frames = self.items(body)
+        self.assertEqual(body.count(b"data: [DONE]"), 1)
+        self.assertEqual(frames[0]["choices"][0]["delta"]["role"], "assistant")
+        self.assertEqual(frames[-2]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(frames[-1]["choices"], [])
+        self.assertEqual(frames[-1]["usage"]["total_tokens"], 11)
+        self.assert_completion(True, True)
+
+    def test_responses_real_assembler_reasoning_and_tool_call(self):
+        def produce(admitted, stopped):
+            call = self.ToolCall("fixture_tool", {"value": 7}, id="call_fixture")
+            yield None
+            yield self.Event("reasoning", "think")
+            yield self.Event("content", "answer")
+            yield self.Event("tool_start", call=call)
+            yield self.Event("tool_args", '{"value":7}', call)
+            yield self.Event("tool_call", call=call)
+            yield self.end(admitted)
+        self.use_source(produce)
+        frames = self.items(self.read(route="/v1/responses"))
+        self.assertEqual(frames[0]["type"], "response.created")
+        self.assertEqual([x["sequence_number"] for x in frames], list(range(len(frames))))
+        self.assertIn("response.reasoning_text.delta", [x["type"] for x in frames])
+        self.assertIn("response.function_call_arguments.delta", [x["type"] for x in frames])
+        self.assertEqual(frames[-1]["type"], "response.completed")
+        final = frames[-1]["response"]
+        self.assertEqual(final["id"], frames[0]["response"]["id"])
+        call = next(item for item in final["output"] if item["type"] == "function_call")
+        self.assertEqual(call["call_id"], "call_fixture")
+        self.assertEqual(json.loads(call["arguments"]), {"value": 7})
+        self.assert_completion(True, True)
+
+    def test_anthropic_real_assembler_signature_tool_and_terminal(self):
+        def produce(admitted, stopped):
+            yield self.Event("reasoning", "think")
+            yield self.Event("content", "answer")
+            yield self.Event("tool_call", call=self.ToolCall("fixture_tool", {"value": 7}))
+            yield self.end(admitted)
+        self.use_source(produce)
+        body = self.read(route="/v1/messages")
+        frames = self.items(body)
+        self.assertEqual(frames[0]["type"], "message_start")
+        self.assertIn("signature_delta", [x.get("delta", {}).get("type") for x in frames])
+        self.assertEqual(frames[-2]["delta"]["stop_reason"], "tool_use")
+        self.assertEqual(frames[-1]["type"], "message_stop")
+        self.assertEqual(sum(x["type"] == "message_stop" for x in frames), 1)
+        self.assertNotIn(b"[DONE]", body)
+        self.assert_completion(True, True)
+
+    def test_responses_missing_receipt_fails_same_created_response(self):
+        def produce(admitted, stopped):
+            yield self.Event("content", "partial")
+        self.use_source(produce)
+        frames = self.items(self.read(route="/v1/responses"))
+        self.assertEqual(frames[0]["type"], "response.created")
+        self.assertEqual(frames[-1]["type"], "response.failed")
+        self.assertEqual(frames[-1]["response"]["id"], frames[0]["response"]["id"])
+        self.assertEqual(frames[-1]["response"]["status"], "failed")
+        self.assertNotIn("response.completed", [x["type"] for x in frames])
+        self.assert_completion(False, False)
+
+    def test_responses_length_receipt_uses_incomplete_terminal(self):
+        def produce(admitted, stopped):
+            yield self.Event("content", "partial")
+            yield self.end(admitted, finish="length")
+        self.use_source(produce)
+        frames = self.items(self.read(route="/v1/responses"))
+        self.assertEqual(frames[-1]["type"], "response.incomplete")
+        self.assertEqual(frames[-1]["response"]["incomplete_details"]["reason"], "max_output_tokens")
+        self.assertNotIn("response.completed", [x["type"] for x in frames])
+        self.assert_completion(True, True)
+
+    def test_coordinator_rejected_receipt_does_not_send_terminal_success(self):
+        def produce(admitted, stopped):
+            yield self.Event("content", "partial")
+            yield self.end(admitted)
+        self.use_source(produce)
+        with patch.object(self.admission, "complete", return_value=SimpleNamespace(code=Code.CONFLICT)) as complete:
+            body = self.read()
+            self.assertTrue(self.fixture.finished.wait(2))
+            complete.assert_called_once()
+            self.assertTrue(complete.call_args.kwargs["physical_finished"])
+        self.assertIn(b"uncertain_inference", body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assertTrue(self.closed.is_set())
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+
+    def test_receipt_for_wrong_generation_never_reports_success(self):
+        def produce(admitted, stopped):
+            yield self.Event("content", "partial")
+            yield self.end(Grant(admitted.attempt, admitted.generation + 1))
+        self.use_source(produce)
+        body = self.read()
+        self.assertIn(b"uncertain_inference", body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assertEqual(body.count(b"data: [DONE]"), 1)
+        self.assert_completion(False, False)
+
+    def test_trailing_event_after_receipt_is_not_replayed(self):
+        def produce(admitted, stopped):
+            yield self.Event("content", "partial")
+            yield self.end(admitted)
+            yield self.Event("content", "must not escape")
+        self.use_source(produce)
+        body = self.read()
+        self.assertIn(b"trailing_stream_event", body)
+        self.assertNotIn(b"must not escape", body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assert_completion(False, False)
+
+    def test_backend_exception_after_delta_preserves_uncertainty(self):
+        def produce(admitted, stopped):
+            yield self.Event("content", "partial")
+            raise RuntimeError("fixture fault")
+        self.use_source(produce)
+        body = self.read()
+        self.assertIn(b"uncertain_inference", body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assertEqual(body.count(b"data: [DONE]"), 1)
+        self.assert_completion(False, False)
+
+    def test_verified_failed_receipt_releases_without_success_terminal(self):
+        def produce(admitted, stopped):
+            yield self.Event("content", "partial")
+            yield self.end(admitted, success=False)
+        self.use_source(produce)
+        body = self.read(route="/v1/messages")
+        self.assertIn(b"inference_failed", body)
+        self.assertNotIn(b"message_stop", body)
+        self.assert_completion(True, False)
+
+    def test_cumulative_output_limit_closes_producer_before_receipt(self):
+        self.fixture.options["max_reply"] = 600
+        def produce(admitted, stopped):
+            yield self.Event("content", "x" * 2000)
+            yield self.end(admitted)
+        self.use_source(produce)
+        body = self.read()
+        self.assertIn(b"reply_too_large", body)
+        self.assertNotIn(b"x" * 100, body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assert_completion(False, False)
+
+    def test_terminal_group_limit_does_not_send_partial_success(self):
+        self.fixture.options["max_reply"] = 600
+        def produce(admitted, stopped):
+            yield self.Event("content", "answer")
+            yield self.end(admitted)
+        self.use_source(produce)
+        body = self.read()
+        self.assertIn(b"reply_too_large", body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assert_completion(True, True)
+
+    def test_shutdown_midstream_closes_generator_without_physical_proof(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def produce(admitted, stopped):
+            yield self.Event("content", "first")
+            if not release.wait(2):
+                raise TimeoutError("test release")
+            yield self.Event("content", "second")
+            yield self.end(admitted)
+        self.use_source(produce)
+        response = self.fixture.request(stream=True).getresponse()
+        try:
+            for _ in range(12):
+                line = response.readline()
+                self.assertTrue(line)
+                if b'"content": "first"' in line:
+                    break
+            else:
+                self.fail("first delta not streamed")
+            self.fixture.stop.set()
+        finally:
+            release.set()
+        body = response.read()
+        self.assertNotIn(b'"content": "second"', body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assert_completion(False, False)
+
+    def test_incremental_unsupported_protocol_and_options_fail_before_submit(self):
+        self.use_source(lambda *a: iter(()))
+        for kw in ({"route": "/v1/completions"}, {"body": b'{"stream":true,"logprobs":true}'}):
+            with self.subTest(kw=kw):
+                response = self.fixture.request(stream=True, **kw).getresponse()
+                self.assertEqual(response.status, 400)
+                self.assertIn(b"incremental_", response.read())
+        self.assertEqual(self.admission.calls, [])
+        self.infer_stream.assert_not_called()
+        self.fixture.infer.assert_not_called()
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+
+
 class StrictSocketTests(unittest.TestCase):
     def setUp(self):
         from .lifecycle import Limits
@@ -738,6 +1009,56 @@ class StrictSocketTests(unittest.TestCase):
         self.assertEqual(self.path.snapshot()["in_flight"], 0)
         self.fixture.infer.assert_called_once()
 
+    def test_incremental_assembler_uses_strict_admission_and_owned_driver(self):
+        from .frontend import Event
+        self.path.transition(self.transition.UNLOCK)
+        self.release.set()
+        def infer(protocol, payload, admitted, deadline, stopped):
+            def events():
+                yield Event("content", "strict incremental")
+                yield StreamEnd(admitted, True, True, {"finish": "stop", "completion_tokens": 2})
+            return StreamSource("strict-model", 4, {}, events())
+        callback = Mock(side_effect=infer)
+        self.fixture.options["infer_stream"] = callback
+        response = self.fixture.request(stream=True).getresponse()
+        self.assertEqual(response.status, 200)
+        body = response.read()
+        self.assertIn(b"strict incremental", body)
+        self.assertIn(b'"finish_reason": "stop"', body)
+        self.assertEqual(body.count(b"data: [DONE]"), 1)
+        self.assertTrue(self.fixture.finished.wait(2))
+        self.assertTrue(self.driver.wait_idle(3))
+        self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+        callback.assert_called_once()
+        self.fixture.infer.assert_not_called()
+
+    def test_incremental_missing_receipt_keeps_strict_admitted_capacity_fenced(self):
+        from .frontend import Event
+        from .lifecycle import ResourceState
+        self.path.transition(self.transition.UNLOCK)
+        self.release.set()
+        def infer(protocol, payload, admitted, deadline, stopped):
+            def events():
+                yield Event("content", "partial")
+            return StreamSource("strict-model", 4, {}, events())
+        callback = Mock(side_effect=infer)
+        self.fixture.options["infer_stream"] = callback
+        response = self.fixture.request(stream=True).getresponse()
+        self.assertEqual(response.status, 200)
+        body = response.read()
+        self.assertIn(b"missing_stream_receipt", body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assertTrue(self.fixture.finished.wait(2))
+        self.assertTrue(self.driver.wait_idle(3))
+        self.assertEqual(self.path.snapshot()["active_tickets"], 1)
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assertIs(self.path.snapshot()["resource"], ResourceState.UNKNOWN)
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+        callback.assert_called_once()
+        self.fixture.infer.assert_not_called()
+
     def test_hold_timeout_never_dispatches_load(self):
         self.fixture.options["timeout"] = 0.12
         response = self.fixture.request().getresponse()
@@ -766,6 +1087,14 @@ class ExistingHandlerTests(StrictSocketTests):
     def test_cold_load_dispatch_in_owned_thread_while_socket_heartbeats(self):
         super().test_cold_load_dispatch_in_owned_thread_while_socket_heartbeats()
         self.assertTrue(self.fixture.finished.wait(2))
+        self.assertEqual(self.gate.snapshot()["keys"][0]["inflight"], 0)
+
+    def test_incremental_assembler_uses_strict_admission_and_owned_driver(self):
+        super().test_incremental_assembler_uses_strict_admission_and_owned_driver()
+        self.assertEqual(self.gate.snapshot()["keys"][0]["inflight"], 0)
+
+    def test_incremental_missing_receipt_keeps_strict_admitted_capacity_fenced(self):
+        super().test_incremental_missing_receipt_keeps_strict_admitted_capacity_fenced()
         self.assertEqual(self.gate.snapshot()["keys"][0]["inflight"], 0)
 
     def test_key_wait_timeout_never_submits_ticket(self):

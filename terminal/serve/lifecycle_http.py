@@ -11,6 +11,7 @@ allowance, not measured Python heap, tokenizer or native memory.
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 import json
 import math
@@ -19,6 +20,7 @@ import socket
 import sys
 import threading
 import time
+from types import GeneratorType, SimpleNamespace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -87,6 +89,31 @@ class InferenceReply:
     physical_finished: bool
     success: bool
     body: bytes
+
+
+@dataclass(frozen=True)
+class StreamEnd:
+    """Trusted terminal receipt for the exact admitted attempt, not native evidence."""
+
+    admitted: AdmittedAttempt
+    physical_finished: bool
+    success: bool
+    done: dict
+
+
+@dataclass(frozen=True)
+class StreamSource:
+    """Prepared metadata and one owned generator: Event, None (ping), StreamEnd.
+
+    The final receipt must be the last item; exhaustion or close alone is not
+    completion evidence. The producer owns its I/O, allocation and time bounds.
+    There is no Service.run call, native dispatch or request preparation here.
+    """
+
+    model: str
+    prompt_tokens: int
+    names: dict
+    events: GeneratorType
 
 
 class HttpFailure(Exception):
@@ -192,6 +219,181 @@ class Wire:
             body = json.dumps(payload).encode()
             self.headers(failure.status, "application/json", size=len(body), deadline=deadline)
             self.write(body, deadline)
+
+
+class IncrementalStream:
+    """Reuse real protocol assemblers over an already-admitted fake event source.
+
+    Count serialized output cumulatively, not measured Python heap. The
+    Responses assembler retains output; the producer and assembler still need
+    independent peak-memory bounds before any production integration.
+    """
+
+    def __init__(self, wire, protocol, payload, maximum, stopped):
+        self.wire, self.protocol, self.payload = wire, protocol, payload
+        self.maximum, self.stopped = maximum, stopped
+        self.sent = 0
+        self.asm = None
+        self.created = self.terminal_started = self.write_failed = False
+
+    def check(self):
+        if self.stopped():
+            raise HttpFailure(503, "admission_cancelled")
+        self.wire.bound()
+
+    @staticmethod
+    def frame(item, event=None):
+        prefix = b"" if event is None else f"event: {event}\n".encode()
+        return prefix + b"data: " + json.dumps(item, ensure_ascii=False, allow_nan=False).encode() + b"\n\n"
+
+    def emit(self, frame, *, terminal=False, created=False):
+        self.check()
+        if self.sent + len(frame) > self.maximum:
+            raise HttpFailure(502, "reply_too_large")
+        if terminal:
+            # Never attempt another terminal frame after an attempted write.
+            self.terminal_started = True
+        try:
+            self.wire.write(frame)
+        except OSError:
+            self.write_failed = True
+            raise
+        self.sent += len(frame)
+        if created:
+            self.created = True
+
+    def emit_terminal(self, frames):
+        # Check the whole terminal group before publishing any success marker.
+        # A partial network write can still fail: never send a second terminal.
+        if not frames or self.sent + sum(map(len, frames)) > self.maximum:
+            raise HttpFailure(502, "reply_too_large")
+        for frame in frames:
+            self.emit(frame, terminal=True)
+
+    def _checked_events(self, events, accept_end):
+        from .frontend import Event, ToolCall
+
+        while True:
+            self.check()
+            try:
+                item = next(events)
+            except StopIteration:
+                raise HttpFailure(503, "missing_stream_receipt") from None
+            if type(item) is StreamEnd:
+                # Exhaust the owned generator before accepting its receipt:
+                # no second end, trailing output or failing producer cleanup.
+                self.check()
+                try:
+                    next(events)
+                except StopIteration:
+                    pass
+                else:
+                    raise HttpFailure(503, "trailing_stream_event")
+                done = accept_end(item)
+                self.check()
+                yield "done", done
+                return
+            self.check()
+            if item is None:
+                yield "ping", None
+            elif (type(item) is Event and type(item.text) is str
+                  and item.kind in ("reasoning", "content", "tool_start", "tool_args", "tool_call")
+                  and (item.kind in ("reasoning", "content") or type(item.call) is ToolCall)):
+                yield "event", item
+            else:
+                raise HttpFailure(502, "invalid_stream_event")
+
+    def run(self, source, accept_end):
+        if type(source) is not StreamSource or type(source.events) is not GeneratorType:
+            raise HttpFailure(502, "invalid_stream_source")
+        with closing(source.events):
+            from . import responses
+            from .server import anthropic_events, openai_chunks
+
+            if (type(source.model) is not str or not source.model
+                    or type(source.prompt_tokens) is not int or not 0 < source.prompt_tokens <= sys.maxsize
+                    or type(source.names) is not dict):
+                raise HttpFailure(502, "invalid_stream_source")
+            with closing(self._checked_events(source.events, accept_end)) as run:
+                # These existing assemblers only consume prepared events here.
+                # No actual Service, engine, load, or secondary admission exists.
+                svc = SimpleNamespace(engine=None, model_for=lambda req: source.model,
+                                      run=lambda *a, **k: run)
+                ids = range(source.prompt_tokens)
+                cancel = threading.Event()
+                if self.protocol == "chat":
+                    options = self.payload.get("stream_options")
+                    split_usage = isinstance(options, dict) and bool(options.get("include_usage"))
+                    terminal_frames = []
+                    with closing(openai_chunks(svc, {}, ids, False, None, 0, cancel, run=run)) as chunks:
+                        for chunk in chunks:
+                            if chunk is None:
+                                self.emit(SSE_KEEPALIVE)
+                                continue
+                            terminal = any(c.get("finish_reason") is not None for c in chunk["choices"])
+                            frames = [self.frame(chunk)]
+                            if split_usage and chunk.get("usage") is not None:
+                                frames = [self.frame({k: v for k, v in chunk.items() if k != "usage"}),
+                                          self.frame({k: chunk[k] for k in ("id", "object", "created", "model")}
+                                                     | {"choices": [], "usage": chunk["usage"]})]
+                            if terminal:
+                                terminal_frames.extend(frames)
+                            else:
+                                for frame in frames:
+                                    self.emit(frame)
+                    if not terminal_frames:
+                        raise HttpFailure(503, "missing_stream_terminal")
+                    self.emit_terminal(terminal_frames + [b"data: [DONE]\n\n"])
+                elif self.protocol == "anthropic":
+                    terminal_frames = []
+                    with closing(anthropic_events(svc, {}, ids, False, None, 0, cancel)) as events:
+                        for item in events:
+                            if item is None:
+                                self.emit(SSE_KEEPALIVE)
+                            else:
+                                name, event = item
+                                frame = self.frame(event, name)
+                                if name in ("message_delta", "message_stop"):
+                                    terminal_frames.append(frame)
+                                else:
+                                    self.emit(frame)
+                    if len(terminal_frames) != 2:
+                        raise HttpFailure(503, "missing_stream_terminal")
+                    self.emit_terminal(terminal_frames)
+                else:
+                    include = self.payload.get("include")
+                    self.asm = responses.Assembler(self.payload, source.model, source.prompt_tokens, source.names,
+                                                   isinstance(include, list) and "reasoning.encrypted_content" in include)
+                    for event in self.asm.start():
+                        self.emit(self.frame(event, event["type"]), created=event["type"] == "response.created")
+                    for kind, item in run:
+                        if kind == "ping":
+                            self.emit(SSE_KEEPALIVE)
+                        elif kind == "event":
+                            for event in self.asm.feed(item):
+                                self.emit(self.frame(event, event["type"]))
+                        else:
+                            frames = [self.frame(event, event["type"]) for event in self.asm.finish(item)]
+                            self.emit_terminal(frames)
+                self.wire.finish()
+
+    def error(self, failure):
+        if self.terminal_started or self.write_failed:
+            return
+        if not self.created:
+            self.wire.error(self.protocol, failure)
+            return
+        # A real response object already exists: use the same failed event
+        # builder as the production Responses handler. Bound this separate
+        # terminal error attempt; if its snapshot is too large, close instead.
+        event = self.asm.failed(failure.code.replace("_", " "), "server_error")
+        frame = self.frame(event, event["type"])
+        if len(frame) > self.maximum:
+            return
+        self.terminal_started = True
+        deadline = self.wire.clock() + self.wire.stall
+        self.wire.write(frame, deadline)
+        self.wire.finish(deadline)
 
 
 def _body_size(handler, maximum):
@@ -431,7 +633,7 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
                   max_reply: int, clock=time.monotonic, stall: float = 0.25,
                   heartbeat_interval: float = 10.0, poll_interval: float = 0.1,
                   ingress_deadline: float | None = None, chunk_writer=None,
-                  route=None, key_limits=None):
+                  route=None, key_limits=None, infer_stream=None):
     """Serve one request using a strict LifecycleTransitions instance.
 
     The application must authenticate via authorized, enforce header limits
@@ -439,7 +641,8 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
     reservation handoff to an owned, bounded transition driver. All callbacks
     are trusted and must honor deadlines; no detached worker is created here.
     The synchronous fake infer callback returns exactly one terminal receipt.
-    Real streaming generation and native dispatch are separate gates.
+    Optional infer_stream drives existing assemblers over a trusted, prepared
+    fake event source. Native dispatch, preparation and full API parity remain separate gates.
     """
     if any(type(n) is not int or n <= 0 for n in (max_body, working_allowance, max_reply)):
         raise ValueError("positive body, working and reply limits required")
@@ -451,9 +654,11 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
         raise ValueError("finite ingress deadline required")
     wire = Wire(handler, deadline, clock, stall, chunk_writer)
     protocol = ROUTES.get(handler.path.split("?", 1)[0] if route is None else route)
-    token = attempt = admitted = raw = payload = reply = None
+    token = attempt = admitted = raw = payload = reply = source = None
     waiting_owned = invoked = completion_attempted = response_committed = terminal_proven = False
     failure = None
+    incremental = None
+    incremental_started = False
     key_owned = False
     key = getattr(handler, "key_id", None)
     admission = path.admission
@@ -495,12 +700,23 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
             raise HttpFailure(400, "invalid_request")
         _check_retained_json(payload, working_allowance)
         stream = payload.get("stream", False)
+        if stream and infer_stream is not None:
+            if protocol not in ("chat", "anthropic", "responses"):
+                raise HttpFailure(400, "incremental_protocol_not_supported")
+            # Structured validation, logprobs and MCP need the real prepared
+            # request path; do not silently claim them in this offline subset.
+            text = payload.get("text")
+            fmt = text.get("format") if isinstance(text, dict) else None
+            if (payload.get("response_format") is not None or payload.get("logprobs")
+                    or payload.get("strata_mcp") or payload.get("return_progress")
+                    or (fmt is not None and fmt != {"type": "text"})):
+                raise HttpFailure(400, "incremental_option_not_supported")
         raw = None
         if stopped():
             raise HttpFailure(503, "server_draining")
         wire.bound()
         # Reuse the existing key policy before submitting the only MLR ticket.
-        # The key charge covers this HTTP request's wait and fake inference,
+        # The key charge covers this HTTP request's wait and fake generation,
         # not native ownership: uncertain admitted work stays fenced by MLR.
         if key_limits is not None:
             next_beat = clock()
@@ -575,31 +791,58 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
         if stopped():
             raise HttpFailure(503, "server_draining")
         wire.bound()
-        # Last local check immediately before calling the synchronous fake
+        # Last local check immediately before calling the trusted fake
         # backend. Real native dispatch needs its own one-shot boundary.
         invoked = True
-        reply = infer(protocol, payload, admitted, deadline, lambda: stopped() or clock() >= deadline)
-        if (type(reply) is not InferenceReply or reply.admitted != admitted
-                or type(reply.physical_finished) is not bool or type(reply.success) is not bool
-                or not reply.physical_finished):
-            complete(physical_finished=False, success=False, uncertain=True)
-            raise HttpFailure(503, "uncertain_inference")
-        receipt = complete(physical_finished=True, success=reply.success)
-        if receipt.code.value != "ok":
-            raise HttpFailure(503, "uncertain_inference")
-        terminal_proven = True
-        if not reply.success:
-            raise HttpFailure(503, "inference_failed")
-        if type(reply.body) is not bytes or not 0 < len(reply.body) <= max_reply:
-            raise HttpFailure(502, "invalid_reply")
-        if stopped():
-            raise HttpFailure(503, "server_draining")
-        wire.bound()
-        if not stream:
-            wire.headers(200, "application/json", size=len(reply.body))
-        response_committed = True
-        wire.write(reply.body)
-        wire.finish()
+        if stream and infer_stream is not None:
+            incremental = IncrementalStream(wire, protocol, payload, max_reply, stopped)
+            incremental_started = True
+
+            def accept_end(end):
+                nonlocal terminal_proven
+                if (end.admitted != admitted or type(end.physical_finished) is not bool
+                        or type(end.success) is not bool or not end.physical_finished):
+                    raise HttpFailure(503, "uncertain_inference")
+                done = end.done
+                receipt = complete(physical_finished=True, success=end.success)
+                if receipt.code.value != "ok":
+                    raise HttpFailure(503, "uncertain_inference")
+                terminal_proven = True
+                if not end.success:
+                    raise HttpFailure(503, "inference_failed")
+                if (type(done) is not dict or done.get("finish") not in ("stop", "length")
+                        or type(done.get("completion_tokens")) is not int or done["completion_tokens"] < 0
+                        or any(type(done[key]) is not int or done[key] < 0
+                               for key in ("prompt_tokens", "reused", "reasoning_tokens") if key in done)):
+                    raise HttpFailure(502, "invalid_stream_receipt")
+                return done
+
+            source = infer_stream(protocol, payload, admitted, deadline, lambda: stopped() or clock() >= deadline)
+            incremental.run(source, accept_end)
+            response_committed = True
+        else:
+            reply = infer(protocol, payload, admitted, deadline, lambda: stopped() or clock() >= deadline)
+            if (type(reply) is not InferenceReply or reply.admitted != admitted
+                    or type(reply.physical_finished) is not bool or type(reply.success) is not bool
+                    or not reply.physical_finished):
+                complete(physical_finished=False, success=False, uncertain=True)
+                raise HttpFailure(503, "uncertain_inference")
+            receipt = complete(physical_finished=True, success=reply.success)
+            if receipt.code.value != "ok":
+                raise HttpFailure(503, "uncertain_inference")
+            terminal_proven = True
+            if not reply.success:
+                raise HttpFailure(503, "inference_failed")
+            if type(reply.body) is not bytes or not 0 < len(reply.body) <= max_reply:
+                raise HttpFailure(502, "invalid_reply")
+            if stopped():
+                raise HttpFailure(503, "server_draining")
+            wire.bound()
+            if not stream:
+                wire.headers(200, "application/json", size=len(reply.body))
+            response_committed = True
+            wire.write(reply.body)
+            wire.finish()
     except HttpFailure as error:
         failure = error
     except TimeoutError:
@@ -632,14 +875,23 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
             # Never retry a failed terminal report or infer release from it.
             failure = HttpFailure(503, "terminal_reporting_failed")
         finally:
-            raw = payload = reply = None
             try:
-                if key_owned:
-                    key_limits.release(key)
+                if incremental is not None and failure is not None and not response_committed:
+                    try:
+                        if not wire.disconnected():
+                            incremental.error(failure)
+                    except (OSError, ValueError, TypeError, RecursionError):
+                        pass
             finally:
-                if token is not None:
-                    budget.release(token)
-    if failure is not None and not response_committed:
+                raw = payload = reply = incremental = None
+                source = None
+                try:
+                    if key_owned:
+                        key_limits.release(key)
+                finally:
+                    if token is not None:
+                        budget.release(token)
+    if failure is not None and not response_committed and not incremental_started:
         try:
             if not wire.disconnected():
                 wire.error(protocol, failure)
