@@ -484,5 +484,176 @@ class StrictTransitionTests(unittest.TestCase):
         self.assertIs(self.path.dispatch(result).reports[0].completion.code, self.code.OK)
 
 
+class NativeProtocolFixtureTests(unittest.TestCase):
+    # Reuse the already-qualified strict coordinator and evidence setup, not
+    # the tests themselves. All physical observations in this fixture are fake.
+    setUp = StrictTransitionTests.setUp
+    scope = StrictTransitionTests.scope
+    observe = StrictTransitionTests.observe
+    recovery_evidence = StrictTransitionTests.recovery_evidence
+    recover = StrictTransitionTests.recover
+    unlocked = StrictTransitionTests.unlocked
+    loaded = StrictTransitionTests.loaded
+
+    def exchange(self, gen_lines, stop_lines=(), *, admitted=None):
+        from .lifecycle_protocol import ScriptedProtocolExchange
+        if admitted is None:
+            self.loaded()
+            admitted = self.path.admission.submit("wire", 1, 30).admitted
+        self.assertIsNotNone(admitted)
+        return ScriptedProtocolExchange(self.path, admitted, ids=(1, 2, 3), max_new=8,
+                                        gen_lines=gen_lines, stop_lines=stop_lines)
+
+    def assert_terminal(self, exchange, outcome, *, finish, stopped=False):
+        self.assertIsNone(outcome.error)
+        self.assertIs(outcome.report.code, self.code.OK)
+        self.assertEqual(outcome.done.admitted, exchange.admitted)
+        self.assertEqual(outcome.done.engine_generation, exchange.admitted.generation)
+        self.assertEqual(outcome.done.finish, finish)
+        self.assertIs(outcome.done.stop_flushed, stopped)
+        self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n", "STOP\n") if stopped
+                         else ("GEN 8 1,2,3\n",))
+
+    def assert_uncertain(self, outcome):
+        from .lifecycle import ResourceState
+        self.assertIsNotNone(outcome.error)
+        self.assertIsNone(outcome.done)
+        self.assertIs(outcome.report.code, self.code.UNCERTAIN)
+        self.assertEqual(self.path.snapshot()["active_tickets"], 1)
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assertIs(self.path.snapshot()["resource"], ResourceState.UNKNOWN)
+
+    def test_native_reader_gen_and_done_exact_fixture(self):
+        exchange = self.exchange(("PP 3 3", "T 7", "T 8", "DONE 2 3 1.0 2.0 stop"))
+        outcome = exchange.run(30)
+        self.assert_terminal(exchange, outcome, finish="stop")
+        self.assertEqual(outcome.tokens, (7, 8))
+        self.assertEqual(outcome.done.generated, 2)
+        self.assertEqual(outcome.done.prompt_tokens, 3)
+
+    def test_extended_done_uses_existing_parser(self):
+        exchange = self.exchange(("T 9", "DONE 1 3 0.5 2.0 length 1 2 2 4 5 6 7 0.5 1 0"))
+        outcome = exchange.run(30)
+        self.assert_terminal(exchange, outcome, finish="length")
+        self.assertEqual(exchange.engine.last["reused"], 2)
+        self.assertEqual(exchange.engine.last["drafts_accepted"], 1)
+        self.assertEqual(exchange.engine.last["file_mb"], 0.5)
+
+    def test_stop_drains_remaining_tokens_before_exact_done(self):
+        exchange = self.exchange(("T 7", "T 8"), ("DONE 2 3 1.0 2.0 stopped",))
+        outcome = exchange.run(30, stop_after=1)
+        self.assert_terminal(exchange, outcome, finish="cancel", stopped=True)
+        self.assertEqual(outcome.tokens, (7,))
+        self.assertEqual(outcome.done.generated, 2)
+
+    def test_coordinator_cancel_targets_exact_in_flight_exchange(self):
+        exchange = self.exchange(("T 7",), ("DONE 1 3 1.0 2.0 cancel",))
+        def cancel(_):
+            self.assertIs(self.path.admission.cancel(exchange.admitted.attempt).code, self.code.PENDING)
+            self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        outcome = exchange.run(30, on_token=cancel)
+        self.assert_terminal(exchange, outcome, finish="cancel", stopped=True)
+
+    def test_claim_refusal_on_hold_does_not_send_or_complete(self):
+        from .lifecycle_protocol import ProtocolUncertain
+        exchange = self.exchange(("DONE 0 3 1.0 2.0 stop",))
+        self.path.transition(Transition.LOCK)
+        with self.assertRaisesRegex(ProtocolUncertain, "invocation refused"):
+            exchange.run(30)
+        self.assertEqual(exchange.commands, ())
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+
+    def test_wrong_generation_and_duplicate_claim_do_not_touch_wire(self):
+        from .lifecycle_adapter import AdmittedAttempt
+        from .lifecycle_protocol import ProtocolUncertain
+        exchange = self.exchange(("T 7", "DONE 1 3 1.0 2.0 stop"))
+        admitted = exchange.admitted
+        wrong = self.exchange((), admitted=AdmittedAttempt(admitted.attempt, admitted.generation + 1))
+        with self.assertRaisesRegex(ProtocolUncertain, "invocation refused"):
+            wrong.run(30)
+        self.assertEqual(wrong.commands, ())
+        self.assertIs(self.path.admission.claim_inference(admitted).code, self.code.OK)
+        with self.assertRaisesRegex(ProtocolUncertain, "invocation refused"):
+            exchange.run(30)
+        self.assertEqual(exchange.commands, ())
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+
+    def test_successful_exchange_cannot_be_replayed(self):
+        from .lifecycle_protocol import ProtocolUncertain
+        exchange = self.exchange(("T 7", "DONE 1 3 1.0 2.0 stop"))
+        self.assert_terminal(exchange, exchange.run(30), finish="stop")
+        with self.assertRaisesRegex(ProtocolUncertain, "one-use"):
+            exchange.run(30)
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n",))
+
+    def test_stale_output_before_gen_is_not_attributed_to_request(self):
+        exchange = self.exchange(("T 7", "DONE 1 3 1.0 2.0 stop"))
+        exchange._lines.put_nowait("DONE 0 3 1.0 2.0 stop")
+        self.assert_uncertain(exchange.run(30))
+        self.assertEqual(exchange.commands, ())
+
+    def test_eof_during_stop_drain_is_not_done(self):
+        exchange = self.exchange(("T 7",), (None,))
+        outcome = exchange.run(30, stop_after=1)
+        self.assert_uncertain(outcome)
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n", "STOP\n"))
+
+    def test_err_followed_by_done_does_not_certify_completion(self):
+        exchange = self.exchange(("T 7", "ERR context_memory", "DONE 1 3 1.0 2.0 stop"))
+        self.assert_uncertain(exchange.run(30))
+
+    def test_inconsistent_done_counts_do_not_release_capacity(self):
+        exchange = self.exchange(("T 7", "DONE 2 3 1.0 2.0 stop"))
+        self.assert_uncertain(exchange.run(30))
+
+    def test_malformed_done_does_not_release_capacity(self):
+        exchange = self.exchange(("T 7", "DONE 1 3 NaN 2.0 stop"))
+        self.assert_uncertain(exchange.run(30))
+
+    def test_duplicate_done_taints_single_use_channel(self):
+        exchange = self.exchange(("T 7", "DONE 1 3 1.0 2.0 stop", "DONE 1 3 1.0 2.0 stop"))
+        self.assert_uncertain(exchange.run(30))
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n",))
+
+    def test_generation_change_cannot_stop_successor_or_accept_old_done(self):
+        import queue
+        exchange = self.exchange(("T 7", "DONE 1 3 1.0 2.0 stop"))
+        successor = SimpleNamespace(stdin=Mock())
+        def replace(_):
+            exchange.engine.gen += 1
+            exchange.engine.proc = successor
+            exchange.engine.lines = queue.Queue()
+            exchange.engine.lines.put_nowait("DONE 0 3 1.0 2.0 stop")
+        outcome = exchange.run(30, stop_after=1, on_token=replace)
+        self.assert_uncertain(outcome)
+        successor.stdin.write.assert_not_called()
+        successor.stdin.flush.assert_not_called()
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n",))
+        self.assertEqual(exchange.engine.lines.qsize(), 1)
+
+    def test_gen_flush_failure_is_uncertain_not_replayed(self):
+        exchange = self.exchange(("T 7", "DONE 1 3 1.0 2.0 stop"))
+        with patch.object(exchange, "_flush", side_effect=OSError("fixture broken pipe")):
+            # The original generator's failure reporter may inspect the
+            # process's exit code. The fixture still has no native process.
+            with patch.object(exchange.engine, "_engine_died", return_value=RuntimeError("fixture")):
+                self.assert_uncertain(exchange.run(30))
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n",))
+
+    def test_absolute_request_deadline_fences_without_late_done(self):
+        exchange = self.exchange(("T 7", "DONE 1 3 1.0 2.0 stop"))
+        def expire(_):
+            self.now = 30.0
+        self.assert_uncertain(exchange.run(30, on_token=expire))
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n",))
+
+    def test_missing_done_has_bounded_stop_drain(self):
+        exchange = self.exchange(("T 7",))
+        self.assert_uncertain(exchange.run(30, timeout=1.0, stop_after=1))
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n", "STOP\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
