@@ -260,7 +260,7 @@ class TheMove(Fixture):
 
     def test_pictures_stay_on_with_the_reader_of_the_engine_and_the_1024_budget(self):
         with declares(*TIER_ENGINE), self.fake_prepare():
-            res = self.move(vram_gib=24.0)  # The default 12 GiB fixture now selects the CPU reader.
+            res = self.move(vram_gib=24.0)  # Explicitly exercise the higher-VRAM GPU reader route.
         self.assertTrue(res["moved"], res)
         out = self.read()
         mp = F.main_paths(self.folder, "Compact")
@@ -269,13 +269,13 @@ class TheMove(Fixture):
         self.assertIn("--vision", out["args"], "the engine's own bare --vision flag")
         self.assertEqual(self.prepared[0]["vision"], self.vision, "the picture file the config named is the one converted")
 
-    def test_pictures_use_the_cpu_reader_on_a_12_gib_card_and_keep_the_1024_budget(self):
+    def test_pictures_use_the_elastic_gpu_reader_on_a_12_gib_card(self):
         with declares(*TIER_ENGINE), self.fake_prepare():
             res = self.move(vram_gib=12.0)
         self.assertTrue(res["moved"], res)
         out = self.read()
         mp = F.main_paths(self.folder, "Compact")
-        self.assertEqual(out["vision"], {"exe": str(self.reader), "mmproj": str(mp["mmproj"]), "model": str(mp["gguf"]), "gpu": False, "max_tokens": 1024})
+        self.assertEqual(out["vision"], {"exe": str(self.reader), "mmproj": str(mp["mmproj"]), "model": str(mp["gguf"]), "gpu": True, "max_tokens": 1024})
         self.assertEqual(out["vision"]["max_tokens"], 1024)
         self.assertIn("--vision", out["args"], "the engine's own bare --vision flag")
         self.assertEqual(self.prepared[0]["vision"], self.vision, "the picture file the config named is the one converted")

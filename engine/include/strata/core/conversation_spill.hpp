@@ -25,6 +25,7 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cerrno>
 #include <cstring>
 #include <cstdint>
 #include <deque>
@@ -1313,17 +1314,34 @@ private:
             uint64_t serial = 0;
             std::error_code e2;
             const fs::path sess = fs::path(p).replace_extension(".session");
-            bool good = serial_of(p, serial) && fs::is_regular_file(sess, e2) && fs::is_regular_file(p, e2);
+            bool transient_io = false;
+            bool good = serial_of(p, serial);
+            if (good) {
+                const bool session_regular = fs::is_regular_file(sess, e2);
+                transient_io = e2 && e2 != std::errc::no_such_file_or_directory;
+                const bool metadata_regular = !transient_io && fs::is_regular_file(p, e2);
+                transient_io = transient_io || (e2 && e2 != std::errc::no_such_file_or_directory);
+                good = session_regular && metadata_regular;
+            }
             Found f;
             if (good) {
                 std::string b;
-                if (std::FILE* fp = std::fopen(p.string().c_str(), "rb")) {
+                const int injected = fault ? fault("metadata_read") : 0;
+                if (injected) {
+                    transient_io = true;
+                    good = false;
+                } else if (std::FILE* fp = std::fopen(p.string().c_str(), "rb")) {
                     char buf[65536];
                     size_t n;
                     while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) { b.append(buf, n); if (b.size() > (size_t(1) << 28)) break; }
-                    if (std::ferror(fp) || b.size() > (size_t(1) << 28)) good = false;
-                    if (std::fclose(fp) != 0) good = false;
-                } else good = false;
+                    const bool read_failed = std::ferror(fp) != 0;
+                    const bool close_failed = std::fclose(fp) != 0;
+                    transient_io = read_failed || close_failed;
+                    if (transient_io || b.size() > (size_t(1) << 28)) good = false;
+                } else {
+                    transient_io = errno != ENOENT;
+                    good = false;
+                }
                 Rd r{b};
 #ifdef STRATA_WITH_LOOP
                 const bool is_v2 = b.size() >= 4 && b.compare(0, 4, "SPM2") == 0;
@@ -1340,20 +1358,34 @@ private:
                     f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
 #endif
                     f.e.bytes = r.pod<uint64_t>();
-                    good = !r.bad && steering <= 1 && model == id.model && config == id.config && fs::file_size(sess, e2) == f.e.bytes && !e2 &&
-                           get_ckpt(r, f.e.live, f.e.bytes);
+                    const auto session_bytes = fs::file_size(sess, e2);
+                    if (e2 && e2 != std::errc::no_such_file_or_directory) transient_io = true;
+                    good = !transient_io && !r.bad && steering <= 1 && model == id.model && config == id.config &&
+                           session_bytes == f.e.bytes && !e2 && get_ckpt(r, f.e.live, f.e.bytes);
                     const uint64_t nc = good ? r.pod<uint64_t>() : 0;
                     good = good && !r.bad && nc <= r.remaining() / 16;
                     for (uint64_t i = 0; good && i < nc; ++i) { ConversationCheckpoint c; good = get_ckpt(r, c, f.e.bytes); if (good) f.e.checkpoints.push_back(std::move(c)); }
                     good = good && !r.bad && r.remaining() == 0;
                 }
-                if (good) { f.e.serial = serial; f.e.file = sess; f.t = fs::last_write_time(p, e2); good = !e2; }
+                if (good) {
+                    f.e.serial = serial;
+                    f.e.file = sess;
+                    f.t = fs::last_write_time(p, e2);
+                    if (e2 && e2 != std::errc::no_such_file_or_directory) transient_io = true;
+                    good = !e2;
+                }
             }
             if (good) { seen.push_back(serial); found.push_back(std::move(f)); }
             else if (!peer) {
-                fs::remove(p, e2);
-                if (e2) explicit_blocked_ = true;
-                else { fs::remove(sess, e2); if (e2) explicit_blocked_ = true; }
+                if (transient_io) {
+                    // A read/open failure is not proof of corruption. Keep the pair
+                    // untouched and suppress orphan cleanup until a later restart.
+                    explicit_blocked_ = true;
+                } else {
+                    fs::remove(p, e2);
+                    if (e2) explicit_blocked_ = true;
+                    else { fs::remove(sess, e2); if (e2) explicit_blocked_ = true; }
+                }
             }
         }
         if (!peer) {

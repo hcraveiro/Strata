@@ -342,6 +342,46 @@ int main() {
 
     {
         const auto root = fs::temp_directory_path() /
+            ("strata-spill-transient-adoption-read-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{451, 461};
+        std::string error;
+        fs::path dir;
+        SavedConversation image;
+        image.live.ids = {451, 452};
+        image.live.gdn.assign(4096, 42);
+        uint64_t serial = 0;
+        bool cleanup = false;
+        {
+            ConversationSpill s;
+            check(s.open(root, 8 * GiB, error, nullptr, &id), "adoption read: open");
+            check(s.put_explicit(image, id, 0, error, serial, cleanup), "adoption read: publish pair");
+            dir = s.dir();
+        }
+        {
+            ConversationSpill s;
+            size_t adopted = 99;
+            auto fault = [](const char* step) { return std::string(step) == "metadata_read" ? EIO : 0; };
+            check(s.open(root, 8 * GiB, error, nullptr, &id, &adopted, {}, {}, fault) &&
+                  adopted == 0 && s.size() == 0,
+                  "adoption read: transient metadata I/O leaves entry unadopted");
+            check(fs::exists(dir / "conv-1.session") && fs::exists(dir / "conv-1.meta") &&
+                  !s.put_explicit(image, id, 0, error, serial, cleanup) &&
+                  !s.put(image, id, error, &serial),
+                  "adoption read: preserve the pair and block writes pending recovery");
+        }
+        {
+            ConversationSpill s;
+            size_t adopted = 0;
+            check(s.open(root, 8 * GiB, error, nullptr, &id, &adopted) &&
+                  adopted == 1 && s.find(1),
+                  "adoption read: a later successful scan recovers the same pair");
+        }
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+
+    {
+        const auto root = fs::temp_directory_path() /
             ("strata-spill-incomplete-enumeration-" + std::to_string(std::random_device{}()));
         const SessionFileIdentity id{501, 511};
         std::string error;
