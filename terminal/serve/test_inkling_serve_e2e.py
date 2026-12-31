@@ -12,6 +12,7 @@ import base64
 import concurrent.futures
 import json
 import os
+import secrets
 import socket
 import struct
 import subprocess
@@ -194,16 +195,23 @@ class _MockServerHarness:
             "open_browser": False,
         }), encoding="utf-8")
         self.proc: subprocess.Popen | None = None
+        self._stop_output: str | None = None
 
     def __enter__(self):
         env = os.environ.copy()
         env["PYTHONPATH"] = str(TERMINAL)
         env["STRATA_DATA_DIR"] = str(self.tmp / "data")
-        self.proc = subprocess.Popen(
-            [sys.executable, str(TERMINAL / "serve" / "server.py"), "--engine", "strata", "--config", str(self.cfg_path),
-             "--host", "127.0.0.1", "--port", str(self.port), "--no-api-key"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
-        )
+        command = [sys.executable, str(TERMINAL / "serve" / "server.py"), "--engine", "strata",
+                   "--config", str(self.cfg_path), "--host", "127.0.0.1", "--port", str(self.port), "--no-api-key"]
+        # Windows terminate() bypasses the server's cleanup. Use its existing
+        # owner pipe instead, so EOF requests a clean engine STOP/QUIT and wait.
+        stdin = None
+        if os.name == "nt":
+            command += ["--owner-fd", "0"]
+            env["STRATA_OWNER_ATTEST_KEY"] = secrets.token_hex(32)
+            stdin = subprocess.PIPE
+        self.proc = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, env=env)
         deadline = time.time() + 20.0
         while time.time() < deadline:
             try:
@@ -212,18 +220,39 @@ class _MockServerHarness:
                         return self
             except Exception:
                 if self.proc.poll() is not None:
-                    out = self.proc.stdout.read() if self.proc.stdout else ""
-                    raise RuntimeError(f"server exited early ({self.proc.returncode}):\n{out}")
+                    out = self.stop()
+                    raise RuntimeError(f"server exited early ({self.proc.returncode}):\n{out[-4000:]}")
                 time.sleep(0.1)
+        self.stop()
         raise RuntimeError("server did not become healthy in time")
 
-    def __exit__(self, *_exc):
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
+    def stop(self) -> str:
+        """Request graceful shutdown and collect stdout before deleting test files."""
+        if self._stop_output is not None:
+            return self._stop_output
+        if self.proc is None:
+            return ""
+        proc = self.proc
+        if proc.poll() is None and os.name != "nt":
+            proc.terminate()  # POSIX SIGTERM invokes the server's clean shutdown
+        try:
+            # communicate closes the owner pipe on Windows and drains stdout
+            # while waiting; no unbounded read() before waiting for exit.
+            out, _ = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired as error:
+            proc.kill()
             try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+                proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired as cleanup_error:
+                raise RuntimeError("fixture server failed to exit after kill") from cleanup_error
+            raise RuntimeError("fixture server did not stop gracefully") from error
+        if proc.returncode != 0:
+            raise RuntimeError(f"fixture server stopped with exit {proc.returncode}:\n{out[-4000:]}")
+        self._stop_output = out
+        return out
+
+    def __exit__(self, *_exc):
+        self.stop()
 
 
 class TestInklingServeE2E(unittest.TestCase):

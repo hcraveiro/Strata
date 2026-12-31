@@ -112,9 +112,14 @@ class SlotRouting(unittest.TestCase):
                     c.chat([{"role": "user", "content": "Name this conversation in three words."}])
                     msgs = next_turn(msgs, reply, "again")
                     reply, _, _ = c.chat(msgs)
-                h.proc.terminate()
-                out = h.proc.stdout.read()
-                h.proc.stdout.close()
+                out = h.stop()
+                self.assertEqual(h.proc.returncode, 0)
+                # The mock engine keeps this file open while it is alive.
+                # Exercise Windows file sharing before TemporaryDirectory
+                # cleanup; retain the normal strict cleanup on all platforms.
+                moved = h.record_path.with_name("recorded_gen.closed.log")
+                h.record_path.rename(moved)
+                self.assertTrue(moved.is_file())
         return [x for x in out.splitlines() if "a side request" in x]
 
     def test_one_slot_says_once_that_a_side_request_replaced_the_chat(self):
