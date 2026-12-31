@@ -11234,6 +11234,15 @@ class KeyLimits:
             reach = min(reach, pol["max_concurrent"])
         return self.held[name] < reach
 
+    def try_acquire(self, key) -> bool:
+        """Count immediately under the existing policy, or leave it unchanged."""
+        pol, name = self._row(key)
+        with self.cv:
+            if not self._room(pol, name):
+                return False
+            self.held[name] += 1
+            return True
+
     def acquire(self, key, cancel=None, deadline=None) -> None:
         """Wait until this key's figures leave room, then count the request.  Raises QueueWaitExpired when
         `deadline` runs out (the handler turns it into the same 429 the engine queue's wait gets) and ClientGone

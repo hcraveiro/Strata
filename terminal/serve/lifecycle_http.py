@@ -22,7 +22,7 @@ import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .lifecycle_wait import WaitStatus, queue_deadline, wait_for_admission
+from .lifecycle_wait import SSE_KEEPALIVE, WaitStatus, queue_deadline, wait_for_admission
 
 if TYPE_CHECKING:
     from .lifecycle_adapter import AdmittedAttempt
@@ -400,15 +400,42 @@ def serve_request(handler, path, budget: IngressBudget, **kwargs):
     return _serve_request(handler, path, budget, **kwargs)
 
 
+def serve_existing_request(handler, path, budget: IngressBudget, *, key_limits, **kwargs):
+    """Inactive entry for a guarded existing handler; no listener or runtime switch.
+
+    Reuse the handler's authentication, origin policy, canonical route mapping
+    and chunk writer. Only the four supported inference routes are served here.
+    The caller owns the guarded handler, worker bound and transition driver.
+    """
+    from .lifecycle_transitions import LifecycleTransitions
+    from .server import KeyLimits, V1_V1_ALIASES, _ChunkedWriter
+
+    if type(path) is not LifecycleTransitions:
+        raise TypeError("strict LifecycleTransitions required")
+    if key_limits is not None and type(key_limits) is not KeyLimits:
+        raise TypeError("existing KeyLimits required")
+    handler.body_read = True
+    if not handler._authorized():
+        return
+    route = handler.path.split("?", 1)[0].rstrip("/")
+    route = V1_V1_ALIASES.get(route, route)
+    if (route.startswith("/v1/") or route == "/completion") and handler._foreign_page():
+        return
+    return serve_request(handler, path, budget, authorized=lambda h: True,
+                         ingress_deadline=handler.ingress_deadline, chunk_writer=_ChunkedWriter,
+                         route=route, key_limits=key_limits, **kwargs)
+
+
 def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_effects, infer,
                   stopping, timeout: float, max_body: int, working_allowance: int,
                   max_reply: int, clock=time.monotonic, stall: float = 0.25,
                   heartbeat_interval: float = 10.0, poll_interval: float = 0.1,
-                  ingress_deadline: float | None = None, chunk_writer=None):
+                  ingress_deadline: float | None = None, chunk_writer=None,
+                  route=None, key_limits=None):
     """Serve one request using a strict LifecycleTransitions instance.
 
-    The application must authenticate and reuse existing per-key policy via
-    authorized, enforce header limits before entry, and provide nonblocking
+    The application must authenticate via authorized, enforce header limits
+    before entry, and provide nonblocking
     reservation handoff to an owned, bounded transition driver. All callbacks
     are trusted and must honor deadlines; no detached worker is created here.
     The synchronous fake infer callback returns exactly one terminal receipt.
@@ -423,10 +450,12 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
     if type(deadline) not in (int, float) or not math.isfinite(deadline):
         raise ValueError("finite ingress deadline required")
     wire = Wire(handler, deadline, clock, stall, chunk_writer)
-    protocol = ROUTES.get(handler.path.split("?", 1)[0])
+    protocol = ROUTES.get(handler.path.split("?", 1)[0] if route is None else route)
     token = attempt = admitted = raw = payload = reply = None
     waiting_owned = invoked = completion_attempted = response_committed = terminal_proven = False
     failure = None
+    key_owned = False
+    key = getattr(handler, "key_id", None)
     admission = path.admission
 
     def stopped():
@@ -470,6 +499,34 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
         if stopped():
             raise HttpFailure(503, "server_draining")
         wire.bound()
+        # Reuse the existing key policy before submitting the only MLR ticket.
+        # The key charge covers this HTTP request's wait and fake inference,
+        # not native ownership: uncertain admitted work stays fenced by MLR.
+        if key_limits is not None:
+            next_beat = clock()
+            while True:
+                if stopped():
+                    raise HttpFailure(503, "server_draining" if stopping() else "admission_cancelled")
+                if clock() >= deadline:
+                    raise HttpFailure(429, "queue_wait_timeout")
+                if key_limits.try_acquire(key):
+                    key_owned = True
+                    break
+                if stream:
+                    if not wire.started:
+                        wire.headers(200, "text/event-stream; charset=utf-8", streaming=True)
+                    if clock() >= next_beat:
+                        wire.write(SSE_KEEPALIVE)
+                        next_beat = clock() + heartbeat_interval
+                left = deadline - clock()
+                if left > 0:
+                    pause = min(poll_interval, left)
+                    if stream:
+                        pause = min(pause, max(0, next_beat - clock()))
+                    time.sleep(pause)
+            if stopped():
+                raise HttpFailure(503, "server_draining" if stopping() else "admission_cancelled")
+            wire.bound()
         ticket_id = uuid4().hex
         decision = admission.submit(ticket_id, size, deadline)
         status = decision.result.code.value
@@ -497,7 +554,7 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
             raise HttpFailure(503, "invalid_admission")
         if decision.result.effects:
             offer_effects(decision.result)
-        if stream:
+        if stream and not wire.started:
             wire.headers(200, "text/event-stream; charset=utf-8", streaming=True)
         if admitted is None:
             # The waiter owns queued cancellation until it returns, including
@@ -576,8 +633,12 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
             failure = HttpFailure(503, "terminal_reporting_failed")
         finally:
             raw = payload = reply = None
-            if token is not None:
-                budget.release(token)
+            try:
+                if key_owned:
+                    key_limits.release(key)
+            finally:
+                if token is not None:
+                    budget.release(token)
     if failure is not None and not response_committed:
         try:
             if not wire.disconnected():

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from .lifecycle_http import HeaderReader, IngressBudget, InferenceReply, guarded_handler, serve_request, _serve_request
+from .lifecycle_http import HeaderReader, IngressBudget, InferenceReply, guarded_handler, serve_request, serve_existing_request, _serve_request
 
 
 class Code(Enum):
@@ -129,24 +129,27 @@ class SocketFixture:
         self.options = dict(timeout=1.5, max_body=4096, working_allowance=4096, max_reply=4096,
                             stall=0.15, heartbeat_interval=0.03, poll_interval=0.01)
         fixture = self
-        base = BaseHTTPRequestHandler if existing is None else existing[0]
+        if existing is None:
+            base = BaseHTTPRequestHandler
+        else:
+            from .server import make_handler
+            base = make_handler(existing)
 
         class Handler(base):
             def do_POST(self):
                 try:
                     options = dict(fixture.options)
-                    if guard is not None:
-                        options["ingress_deadline"] = self.ingress_deadline
+                    common = dict(offer_effects=fixture.offer, infer=fixture.infer,
+                                  stopping=fixture.stop.is_set, **options)
                     if existing is not None:
-                        self.body_read = True
-                        if not self._authorized() or self._foreign_page():
-                            return
-                        options["chunk_writer"] = existing[1]
-                    authorized = (lambda h: True) if existing is not None else (
-                        lambda h: h.headers.get("Authorization") == "Bearer fixture")
-                    serve(self, fixture.path, fixture.budget, authorized=authorized,
-                          offer_effects=fixture.offer, infer=fixture.infer,
-                          stopping=fixture.stop.is_set, **options)
+                        serve_existing_request(self, fixture.path, fixture.budget,
+                                               key_limits=existing.key_limits, **common)
+                    else:
+                        if guard is not None:
+                            common["ingress_deadline"] = self.ingress_deadline
+                        serve(self, fixture.path, fixture.budget,
+                              authorized=lambda h: h.headers.get("Authorization") == "Bearer fixture",
+                              **common)
                 finally:
                     fixture.finished.set()
 
@@ -757,11 +760,104 @@ class StrictSocketTests(unittest.TestCase):
 
 class ExistingHandlerTests(StrictSocketTests):
     def make_fixture(self):
-        from .server import make_handler, _ChunkedWriter
+        from .server import KeyLimits, api_key_limits_of
+        self.gate = KeyLimits(api_key_limits_of({"fixture": {"name": "fixture", "max_concurrent": 1}}, 1),
+                              lambda: 1)
         self.svc = SimpleNamespace(api_key="fixture", host_names={"fixture", "127.0.0.1", "localhost"},
-                                   allowed_hosts=[], trusted_origins=[], cors_origins=[])
-        return SocketFixture(self.path, strict=True, existing=(make_handler(self.svc), _ChunkedWriter),
-                             guard=dict(timeout=0.8, max_header_bytes=8192))
+                                   allowed_hosts=[], trusted_origins=[], cors_origins=[], key_limits=self.gate)
+        self.clock = ObservedClock()
+        fixture = SocketFixture(self.path, strict=True, existing=self.svc,
+                                guard=dict(timeout=0.8, max_header_bytes=8192, clock=self.clock))
+        fixture.options["clock"] = self.clock
+        return fixture
+
+    def test_cold_load_dispatch_in_owned_thread_while_socket_heartbeats(self):
+        super().test_cold_load_dispatch_in_owned_thread_while_socket_heartbeats()
+        self.assertTrue(self.fixture.finished.wait(2))
+        self.assertEqual(self.gate.snapshot()["keys"][0]["inflight"], 0)
+
+    def test_key_wait_timeout_never_submits_ticket(self):
+        self.assertTrue(self.gate.try_acquire("fixture"))
+        try:
+            response = self.fixture.request().getresponse()
+            self.assertEqual(response.status, 429)
+            self.assertIn(b"queue_wait_timeout", response.read())
+            self.assertTrue(self.fixture.finished.wait(2))
+            self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+            self.assertEqual(self.gate.snapshot()["keys"][0]["inflight"], 1)
+            self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+            self.fixture.infer.assert_not_called()
+            self.fixture.offer.assert_not_called()
+        finally:
+            self.gate.release("fixture")
+
+    def test_key_wait_stream_heartbeat_then_exact_admission_wait(self):
+        with patch.object(self.path.admission, "submit", wraps=self.path.admission.submit) as submit:
+            self.assertTrue(self.gate.try_acquire("fixture"))
+            try:
+                response = self.fixture.request(stream=True).getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.readline(), b": keep-alive\n")
+                self.assertEqual(response.readline(), b"\n")
+                submit.assert_not_called()
+                self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+                self.fixture.offer.assert_not_called()
+            finally:
+                self.gate.release("fixture")
+            body = response.read()
+            self.assertIn(b"queue_wait_timeout", body)
+            self.assertEqual(body.count(b"data: [DONE]"), 1)
+            self.assertTrue(self.fixture.finished.wait(2))
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2], self.clock.started_at + 0.8)
+        self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+        self.assertEqual(self.gate.snapshot()["keys"][0]["inflight"], 0)
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+        self.fixture.infer.assert_not_called()
+
+    def test_disconnect_during_key_wait_preserves_other_owner(self):
+        self.assertTrue(self.gate.try_acquire("fixture"))
+        try:
+            with socket.create_connection(self.fixture.server.server_address, timeout=2) as sock:
+                payload = b'{"stream":true}'
+                sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: fixture\r\n"
+                             b"Authorization: Bearer fixture\r\nContent-Length: "
+                             + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+                response = http.client.HTTPResponse(sock)
+                response.begin()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.readline(), b": keep-alive\n")
+                response.close()
+                sock.shutdown(socket.SHUT_RDWR)
+            self.assertTrue(self.fixture.finished.wait(2))
+            self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+            self.assertEqual(self.gate.snapshot()["keys"][0]["inflight"], 1)
+            self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+            self.fixture.offer.assert_not_called()
+            self.fixture.infer.assert_not_called()
+        finally:
+            self.gate.release("fixture")
+
+    def test_existing_anthropic_alias_uses_same_transport(self):
+        response = self.fixture.request(route="/v1/v1/messages/?beta=true").getresponse()
+        self.assertEqual(response.status, 429)
+        payload = json.loads(response.read())
+        self.assertEqual(payload["type"], "error")
+        self.assertEqual(payload["error"]["code"], "queue_wait_timeout")
+        self.assertTrue(self.fixture.finished.wait(2))
+        self.assertEqual(self.gate.snapshot()["keys"][0]["inflight"], 0)
+        self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+
+    def test_existing_key_policy_reservations_not_borrowed(self):
+        from .server import KeyLimits, api_key_limits_of
+        gate = KeyLimits(api_key_limits_of({"ha": {"reserved_capacity": 1}, "other": {}}, 2),
+                         lambda: 2)
+        self.assertTrue(gate.try_acquire("other"))
+        self.assertFalse(gate.try_acquire("other"))
+        self.assertTrue(gate.try_acquire("ha"))
+        gate.release("ha")
+        gate.release("other")
+        self.assertEqual([k["inflight"] for k in gate.snapshot()["keys"]], [0, 0])
 
     def test_existing_origin_denies_before_admission(self):
         self.svc.api_key = None
