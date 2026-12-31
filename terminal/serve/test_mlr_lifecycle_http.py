@@ -5,6 +5,7 @@ from enum import Enum
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 from queue import Queue
 import select
 import socket
@@ -978,8 +979,210 @@ class IncrementalSocketTests(unittest.TestCase):
         self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
 
 
-class StrictSocketTests(unittest.TestCase):
+def fixture_text_preparer(**overrides):
+    from .frontend import ChatTemplate
+    from .lifecycle_prepare import TextPreparer
+    from .server import ByteTokenizer
+    config = dict(tokenizer=ByteTokenizer(), template=ChatTemplate(Path(__file__).with_name("chat_template.jinja")),
+                  model="prepared-model", max_context=8192, max_prompt_tokens=4096)
+    config.update(overrides)
+    return TextPreparer(**config)
+
+
+class PreparedSocketTests(unittest.TestCase):
     def setUp(self):
+        from . import frontend
+        family = patch.object(frontend, "_FAMILY", None)
+        family.start()
+        self.addCleanup(family.stop)
+        self.preparer = fixture_text_preparer()
+        self.admission = FakeAdmission()
+        self.admission.ready.set()
+        self.fixture = SocketFixture(SimpleNamespace(admission=self.admission))
+        self.addCleanup(self.fixture.close)
+        self.fixture.options.update(timeout=3.0, working_allowance=65000, max_reply=24000,
+                                    text_preparer=self.preparer)
+        self.prepared = []
+        self.callback = Mock(side_effect=self.produce)
+        self.fixture.options["infer_stream"] = self.callback
+
+    @staticmethod
+    def chat(**kwargs):
+        return {"stream": True, "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 16, **kwargs}
+
+    def produce(self, protocol, prepared, admitted, deadline, stopped):
+        from .frontend import Event
+        from .lifecycle_prepare import PreparedText
+        self.assertIs(type(prepared), PreparedText)
+        self.prepared.append(prepared)
+        def events():
+            yield Event("content", "prepared answer")
+            yield StreamEnd(admitted, True, True, {"finish": "stop", "completion_tokens": 2,
+                                                  "prompt_tokens": len(prepared.ids)})
+        return StreamSource(prepared.model, len(prepared.ids), prepared.names, events())
+
+    def request(self, req, route="/v1/chat/completions"):
+        self.fixture.finished.clear()
+        body = json.dumps(req).encode()
+        response = self.fixture.request(route=route, body=body).getresponse()
+        data = response.read()
+        self.assertTrue(self.fixture.finished.wait(2))
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+        return response.status, data
+
+    def assert_rejected(self, req, status, code, route="/v1/chat/completions"):
+        actual, body = self.request(req, route)
+        self.assertEqual(actual, status, body)
+        self.assertIn(code.encode(), body)
+        self.assertEqual(self.admission.calls, [])
+        self.callback.assert_not_called()
+        self.fixture.offer.assert_not_called()
+        self.fixture.infer.assert_not_called()
+
+    def test_chat_prepared_real_prompt_and_retained_ticket_charge(self):
+        from .frontend import openai_to_messages
+        req = self.chat()
+        status, body = self.request(req)
+        self.assertEqual(status, 200)
+        self.assertIn(b"prepared answer", body)
+        self.assertIn(b"data: [DONE]", body)
+        p = self.prepared[0]
+        messages, tools, kwargs = openai_to_messages(req)
+        rendered = self.preparer.template.render(messages, tools=tools, **kwargs)
+        self.assertEqual(p.ids, tuple(self.preparer.tok.encode(rendered, parse_special=True)))
+        self.assertEqual(p.max_new, 16)
+        self.assertEqual(p.model, "prepared-model")
+        self.assertEqual([x[0] for x in self.admission.calls], ["submit", "complete"])
+        self.assertGreater(self.admission.calls[0][2], len(json.dumps(req).encode()))
+        self.assertTrue(self.admission.calls[-1][2]["physical_finished"])
+        self.callback.assert_called_once()
+        self.fixture.infer.assert_not_called()
+
+    def test_qwen4_prepared_uses_vendored_template_and_dialect(self):
+        from . import frontend
+        data = Path(__file__).resolve().parents[1] / "tests" / "data" / "qwen4"
+        with patch.object(frontend, "_FAMILY", "qwen4"):
+            preparer = fixture_text_preparer(family="qwen4",
+                                            template=frontend.ChatTemplate(data / "chat_template.jinja"))
+            self.fixture.options["text_preparer"] = preparer
+            req = self.chat(messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+                            reasoning_effort="off")
+            status, body = self.request(req)
+            self.assertEqual(status, 200)
+            self.assertIn(b"prepared answer", body)
+            p = self.prepared[0]
+            self.assertFalse(p.thinking)
+            golden = json.loads((data / "golden.json").read_text(encoding="utf-8"))
+            self.assertEqual(p.ids, tuple(preparer.tok.encode(golden["effort_off"]["string"],
+                                                            parse_special=True)))
+
+    def test_responses_prepared_function_tool_mapping(self):
+        req = {"stream": True, "input": "hello", "max_output_tokens": 32,
+               "tools": [{"type": "function", "name": "lookup", "description": "lookup a value",
+                          "parameters": {"type": "object", "properties": {}}}]}
+        status, body = self.request(req, "/v1/responses")
+        self.assertEqual(status, 200)
+        self.assertIn(b"response.completed", body)
+        p = self.prepared[0]
+        self.assertEqual(p.names["lookup"], (None, "lookup", "function"))
+        self.assertEqual(p.max_new, 32)
+        self.assertTrue(p.ids)
+        self.assertEqual([x[0] for x in self.admission.calls], ["submit", "complete"])
+
+    def test_anthropic_prepared_system_and_messages(self):
+        req = {"stream": True, "system": "Be concise.", "messages": [{"role": "user", "content": "hello"}],
+               "max_tokens": 32, "thinking": {"type": "disabled"}}
+        status, body = self.request(req, "/v1/messages")
+        self.assertEqual(status, 200)
+        self.assertIn(b"message_stop", body)
+        p = self.prepared[0]
+        self.assertFalse(p.thinking)
+        self.assertEqual(p.max_new, 32)
+        decoded = self.preparer.tok.decode(list(p.ids))
+        self.assertIn("Be concise.", decoded)
+        self.assertIn("hello", decoded)
+
+    def test_invalid_or_unsupported_requests_never_submit(self):
+        for req in (self.chat(messages=[]), self.chat(continue_final_message=True),
+                    self.chat(tool_choice="required"),
+                    self.chat(messages=[{"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": "https://invalid.example/image.png"}}]}]),
+                    self.chat(max_tokens=True), self.chat(stop=12)):
+            with self.subTest(req=req):
+                self.assert_rejected(req, 400, "invalid_prepared_request")
+
+    def test_context_limit_refuses_before_admission(self):
+        self.assert_rejected(self.chat(max_tokens=8192), 400, "invalid_prepared_request")
+
+    def test_prompt_token_limit_refuses_before_admission(self):
+        self.fixture.options["text_preparer"] = fixture_text_preparer(max_prompt_tokens=32)
+        self.assert_rejected(self.chat(messages=[{"role": "user", "content": "x" * 300}]),
+                             400, "invalid_prepared_request")
+
+    def test_retained_representation_budget_refuses_before_admission(self):
+        self.fixture.options["working_allowance"] = 4096
+        self.assert_rejected(self.chat(messages=[{"role": "user", "content": "x" * 300}]),
+                             413, "decoded_body_too_large")
+
+    def test_stop_during_encoding_never_submits(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        encode = self.preparer.tok.encode
+        def delayed(*args, **kwargs):
+            entered.set()
+            if not release.wait(2):
+                raise TimeoutError("test release")
+            return encode(*args, **kwargs)
+        with patch.object(self.preparer.tok, "encode", side_effect=delayed):
+            conn = self.fixture.request(body=json.dumps(self.chat()).encode())
+            try:
+                self.assertTrue(entered.wait(2))
+                self.fixture.stop.set()
+            finally:
+                release.set()
+            response = conn.getresponse()
+            self.assertEqual(response.status, 503)
+            self.assertIn(b"admission_cancelled", response.read())
+            self.assertTrue(self.fixture.finished.wait(2))
+        self.assertEqual(self.admission.calls, [])
+        self.callback.assert_not_called()
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+
+    def test_prepared_source_mismatch_fences_without_success(self):
+        def wrong(protocol, p, admitted, deadline, stopped):
+            source = self.produce(protocol, p, admitted, deadline, stopped)
+            return StreamSource(source.model, source.prompt_tokens + 1, source.names, source.events)
+        self.callback.side_effect = wrong
+        status, body = self.request(self.chat())
+        self.assertEqual(status, 200)
+        self.assertIn(b"prepared_metadata_mismatch", body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assertEqual([x[0] for x in self.admission.calls], ["submit", "complete"])
+        self.assertFalse(self.admission.calls[-1][2]["physical_finished"])
+        self.assertTrue(self.admission.calls[-1][2]["uncertain"])
+
+    def test_prepared_terminal_count_mismatch_no_success_frame(self):
+        from .frontend import Event
+        def wrong(protocol, p, admitted, deadline, stopped):
+            def events():
+                yield Event("content", "partial")
+                yield StreamEnd(admitted, True, True, {"finish": "stop", "completion_tokens": p.max_new + 1})
+            return StreamSource(p.model, len(p.ids), p.names, events())
+        self.callback.side_effect = wrong
+        status, body = self.request(self.chat())
+        self.assertEqual(status, 200)
+        self.assertIn(b"prepared_receipt_mismatch", body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assertEqual([x[0] for x in self.admission.calls], ["submit", "complete"])
+        self.assertTrue(self.admission.calls[-1][2]["physical_finished"])
+
+    def test_prepared_nonstream_never_falls_back_to_unprepared_inference(self):
+        self.assert_rejected(self.chat(stream=False), 400, "prepared_stream_required")
+
+
+class StrictSocketTests(unittest.TestCase):
+    def setUp(self, *, max_ticket_bytes=4096):
         from .lifecycle import Limits
         from .lifecycle_evidence import EffectEvidence, OwnershipObservation, ProcessObservation, RecoveryEvidence, ScopeObservation
         from .lifecycle_transitions import LifecycleTransitions, Transition, TransitionDriver
@@ -993,7 +1196,7 @@ class StrictSocketTests(unittest.TestCase):
             if not self.release.wait(3):
                 raise TimeoutError("fixture backend deadline")
             return EffectEvidence(effect, True, (scope("engine", True), scope("vision")))
-        self.path = LifecycleTransitions(limits=Limits(4, 4096), clock=time.monotonic, backend=backend)
+        self.path = LifecycleTransitions(limits=Limits(4, max_ticket_bytes), clock=time.monotonic, backend=backend)
         owner = self.path.begin_recovery()
         seal = self.path.seal_recovery(owner)
         snap = self.path.snapshot()
@@ -1089,7 +1292,7 @@ class StrictSocketTests(unittest.TestCase):
 
 
 class ExistingHandlerTests(StrictSocketTests):
-    def make_fixture(self):
+    def make_fixture(self, *, guard_timeout=0.8):
         from .server import KeyLimits, api_key_limits_of
         self.gate = KeyLimits(api_key_limits_of({"fixture": {"name": "fixture", "max_concurrent": 1}}, 1),
                               lambda: 1)
@@ -1097,7 +1300,7 @@ class ExistingHandlerTests(StrictSocketTests):
                                    allowed_hosts=[], trusted_origins=[], cors_origins=[], key_limits=self.gate)
         self.clock = ObservedClock()
         fixture = SocketFixture(self.path, strict=True, existing=self.svc,
-                                guard=dict(timeout=0.8, max_header_bytes=8192, clock=self.clock))
+                                guard=dict(timeout=guard_timeout, max_header_bytes=8192, clock=self.clock))
         fixture.options["clock"] = self.clock
         return fixture
 
@@ -1212,6 +1415,49 @@ class ExistingHandlerTests(StrictSocketTests):
         self.fixture.offer.assert_not_called()
         self.fixture.infer.assert_not_called()
         self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+
+
+class PreparedStrictSocketTests(unittest.TestCase):
+    def make_fixture(self):
+        return ExistingHandlerTests.make_fixture(self, guard_timeout=3.0)
+
+    def setUp(self):
+        from . import frontend
+        family = patch.object(frontend, "_FAMILY", None)
+        family.start()
+        self.addCleanup(family.stop)
+        StrictSocketTests.setUp(self, max_ticket_bytes=65536)
+        self.fixture.options.update(working_allowance=48000, max_reply=24000,
+                                    text_preparer=fixture_text_preparer())
+
+    def test_prepared_request_reaches_exact_strict_admission_once(self):
+        from .frontend import Event
+        from .lifecycle_prepare import PreparedText
+        self.path.transition(self.transition.UNLOCK)
+        self.release.set()
+        def infer(protocol, prepared, admitted, deadline, stopped):
+            self.assertIs(type(prepared), PreparedText)
+            self.assertEqual(prepared.max_new, 16)
+            def events():
+                yield Event("content", "prepared strict")
+                yield StreamEnd(admitted, True, True, {"finish": "stop", "completion_tokens": 2})
+            return StreamSource(prepared.model, len(prepared.ids), prepared.names, events())
+        callback = Mock(side_effect=infer)
+        self.fixture.options["infer_stream"] = callback
+        req = {"stream": True, "messages": [{"role": "user", "content": "hello"}], "max_tokens": 16}
+        response = self.fixture.request(body=json.dumps(req).encode()).getresponse()
+        self.assertEqual(response.status, 200)
+        body = response.read()
+        self.assertIn(b"prepared strict", body)
+        self.assertIn(b'"finish_reason": "stop"', body)
+        self.assertTrue(self.fixture.finished.wait(2))
+        self.assertTrue(self.driver.wait_idle(3))
+        self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+        self.assertEqual(self.gate.snapshot()["keys"][0]["inflight"], 0)
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+        callback.assert_called_once()
+        self.fixture.infer.assert_not_called()
 
 
 if __name__ == "__main__":

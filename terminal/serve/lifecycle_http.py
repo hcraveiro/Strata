@@ -515,11 +515,12 @@ def _check_retained_json(payload, allowance):
             for key, child in value.items():
                 visit(key, depth + 1)
                 visit(child, depth + 1)
-        elif isinstance(value, list):
+        elif isinstance(value, (list, tuple)):
             for child in value:
                 visit(child, depth + 1)
 
     visit(payload, 0)
+    return allowance - remaining
 
 
 class HeaderLimitExceeded(OSError):
@@ -653,7 +654,7 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
                   max_reply: int, clock=time.monotonic, stall: float = 0.25,
                   heartbeat_interval: float = 10.0, poll_interval: float = 0.1,
                   ingress_deadline: float | None = None, chunk_writer=None,
-                  route=None, key_limits=None, infer_stream=None):
+                  route=None, key_limits=None, infer_stream=None, text_preparer=None):
     """Serve one request using a strict LifecycleTransitions instance.
 
     The application must authenticate via authorized, enforce header limits
@@ -662,7 +663,9 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
     are trusted and must honor deadlines; no detached worker is created here.
     The synchronous fake infer callback returns exactly one terminal receipt.
     Optional infer_stream drives existing assemblers over a trusted, prepared
-    fake event source. Native dispatch, preparation and full API parity remain separate gates.
+    fake event source. An explicit isolated text_preparer supplies PreparedText
+    instead of the original payload to infer_stream. Native dispatch and full
+    API parity remain separate gates.
     """
     if any(type(n) is not int or n <= 0 for n in (max_body, working_allowance, max_reply)):
         raise ValueError("positive body, working and reply limits required")
@@ -674,7 +677,7 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
         raise ValueError("finite ingress deadline required")
     wire = Wire(handler, deadline, clock, stall, chunk_writer)
     protocol = ROUTES.get(handler.path.split("?", 1)[0] if route is None else route)
-    token = attempt = admitted = raw = payload = reply = source = None
+    token = attempt = admitted = raw = payload = reply = source = prepared = None
     waiting_owned = invoked = completion_attempted = response_committed = terminal_proven = False
     failure = None
     incremental = None
@@ -732,6 +735,30 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
                     or (fmt is not None and fmt != {"type": "text"})):
                 raise HttpFailure(400, "incremental_option_not_supported")
         raw = None
+        ticket_bytes = size
+        if text_preparer is not None:
+            from .lifecycle_prepare import TextPreparer
+            if type(text_preparer) is not TextPreparer:
+                raise TypeError("isolated TextPreparer required")
+            if not stream or infer_stream is None:
+                raise HttpFailure(400, "prepared_stream_required")
+
+            def check_preparation():
+                if stopped():
+                    raise HttpFailure(503, "admission_cancelled")
+                wire.bound()
+
+            try:
+                prepared = text_preparer.prepare(protocol, payload, check_preparation)
+            except ValueError:
+                raise HttpFailure(400, "invalid_prepared_request") from None
+            check_preparation()
+            # Charge both original JSON and retained prepared representation
+            # within the already-reserved working allowance. Count shared
+            # references conservatively; transient rendering is not measured.
+            retained = _check_retained_json((payload, vars(prepared)),
+                                            working_allowance - sys.getsizeof(prepared))
+            ticket_bytes += retained + sys.getsizeof(prepared)
         if stopped():
             raise HttpFailure(503, "server_draining")
         wire.bound()
@@ -764,7 +791,7 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
                 raise HttpFailure(503, "server_draining" if stopping() else "admission_cancelled")
             wire.bound()
         ticket_id = uuid4().hex
-        decision = admission.submit(ticket_id, size, deadline)
+        decision = admission.submit(ticket_id, ticket_bytes, deadline)
         status = decision.result.code.value
         candidate = decision.attempt
         if status not in ("ok", "pending"):
@@ -835,9 +862,20 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
                         or any(type(done[key]) is not int or done[key] < 0
                                for key in ("prompt_tokens", "reused", "reasoning_tokens") if key in done)):
                     raise HttpFailure(502, "invalid_stream_receipt")
+                if prepared is not None and (
+                        done.get("prompt_tokens", len(prepared.ids)) != len(prepared.ids)
+                        or done["completion_tokens"] > prepared.max_new):
+                    raise HttpFailure(502, "prepared_receipt_mismatch")
                 return done
 
-            source = infer_stream(protocol, payload, admitted, deadline, lambda: stopped() or clock() >= deadline)
+            source = infer_stream(protocol, prepared if prepared is not None else payload, admitted,
+                                  deadline, lambda: stopped() or clock() >= deadline)
+            if prepared is not None and type(source) is StreamSource:
+                if (source.model != prepared.model or source.prompt_tokens != len(prepared.ids)
+                        or source.names != prepared.names):
+                    if type(source.events) is GeneratorType:
+                        source.events.close()
+                    raise HttpFailure(502, "prepared_metadata_mismatch")
             incremental.run(source, accept_end)
             response_committed = True
         else:
@@ -904,7 +942,7 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
                         pass
             finally:
                 raw = payload = reply = incremental = None
-                source = None
+                source = prepared = None
                 try:
                     if key_owned:
                         key_limits.release(key)
