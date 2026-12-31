@@ -13,7 +13,7 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: 'f139f44eb58409ae7f740d415d1a881140f0fbdd'
+  SOURCE_SHA: '4b7948aacf1a5689de73cbd491a39dfbc9f613a5'
   EXPECTED_MLR_TESTS: '220'
 
 jobs:
@@ -313,6 +313,37 @@ jobs:
                   for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
                       print(line.encode("ascii", "backslashreplace").decode("ascii"))
               sys.exit(0 if rc == 0 else 1)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Inkling fixture shutdown preflight
+        shell: powershell
+        run: |
+          @'
+          import os, pathlib, runpy, shutil, sys, tempfile
+          import xml.etree.ElementTree as ET
+          root = pathlib.Path.cwd()
+          check = runpy.run_path(str(root / "tools" / "check"))
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-inkling-preflight-", dir=os.environ["RUNNER_TEMP"]))
+          try:
+              ctx = check["Scratch"](str(scratch), True)
+              for attempt in range(1, 4):
+                  log = scratch / f"inkling-{attempt}.log"
+                  xml = scratch / f"inkling-{attempt}.xml"
+                  cmd = [sys.executable, "-m", "pytest", "-vv", "-p", "no:cacheprovider",
+                         "-o", "faulthandler_timeout=30", "--junitxml", str(xml),
+                         "serve/test_inkling_slot_routing.py::SlotRouting::test_one_slot_says_once_that_a_side_request_replaced_the_chat",
+                         "serve/test_inkling_slot_routing.py::SlotRouting::test_two_slots_never_say_it"]
+                  rc, seconds = check["run_cmd"](cmd, str(root / "terminal"), ctx.env(), 120, str(log))
+                  print("Inkling shutdown preflight", attempt, "exit:", rc, "seconds:", round(seconds, 1), flush=True)
+                  if log.is_file():
+                      print(log.read_text(encoding="utf-8", errors="replace")[-12000:].encode("ascii", "backslashreplace").decode("ascii"))
+                  if rc != 0 or not xml.is_file():
+                      sys.exit(1)
+                  cases = list(ET.parse(xml).iter("testcase"))
+                  if len(cases) != 2 or any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")):
+                      sys.exit(1)
           finally:
               shutil.rmtree(scratch)
           '@ | python -
