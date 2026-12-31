@@ -118,6 +118,29 @@ jobs:
           if [ -n "$CHECK_SHARD" ]; then args+=(--shard "$CHECK_SHARD"); fi
           python tools/check "${args[@]}" || rc=$?
           if [ -f "$scratch/result.json" ]; then cat "$scratch/result.json"; else rc=1; fi
+          if [ "$rc" -ne 0 ]; then
+            python - "$scratch/check/py-serve.xml" <<'PY' || true
+          import pathlib, sys, xml.etree.ElementTree as ET
+          report = pathlib.Path(sys.argv[1])
+          if not report.is_file():
+              print("No py-serve JUnit report was produced.")
+              sys.exit(0)
+          try:
+              cases = ET.parse(report).iter("testcase")
+              count = 0
+              for case in cases:
+                  for tag in ("error", "failure"):
+                      for detail in case.findall(tag):
+                          count += 1
+                          if count <= 20:
+                              name = case.get("classname", "") + "." + case.get("name", "")
+                              message = detail.get("message", "") + "\n" + (detail.text or "")
+                              print(name, tag, message[-3000:].encode("ascii", "backslashreplace").decode("ascii"))
+              print("JUnit errors/failures:", count, "(at most 20 printed)")
+          except (OSError, ET.ParseError) as exc:
+              print("Could not read JUnit diagnostics:", type(exc).__name__)
+          PY
+          fi
           exit "$rc"
       - name: Clean Python environment
         if: always()
@@ -267,7 +290,30 @@ jobs:
               $rc = $LASTEXITCODE
               $result = Join-Path $scratch 'result.json'
               if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result } else { $rc = 1 }
-              if ($rc -ne 0) { throw "tools/check failed: $rc" }
+              if ($rc -ne 0) {
+                  @'
+          import pathlib, sys, xml.etree.ElementTree as ET
+          report = pathlib.Path(sys.argv[1])
+          if not report.is_file():
+              print("No py-serve JUnit report was produced.")
+              sys.exit(0)
+          try:
+              cases = ET.parse(report).iter("testcase")
+              count = 0
+              for case in cases:
+                  for tag in ("error", "failure"):
+                      for detail in case.findall(tag):
+                          count += 1
+                          if count <= 20:
+                              name = case.get("classname", "") + "." + case.get("name", "")
+                              message = detail.get("message", "") + "\n" + (detail.text or "")
+                              print(name, tag, message[-3000:].encode("ascii", "backslashreplace").decode("ascii"))
+              print("JUnit errors/failures:", count, "(at most 20 printed)")
+          except (OSError, ET.ParseError) as exc:
+              print("Could not read JUnit diagnostics:", type(exc).__name__)
+          '@ | python - (Join-Path $scratch 'check/py-serve.xml')
+                  throw "tools/check failed: $rc"
+              }
           } finally {
               Remove-Item -LiteralPath $scratch -Recurse -Force
           }
