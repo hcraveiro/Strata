@@ -12,7 +12,6 @@ import base64
 import concurrent.futures
 import json
 import os
-import secrets
 import socket
 import struct
 import subprocess
@@ -145,6 +144,33 @@ def _post_sse(url: str, body: dict, timeout: float = 30.0) -> list[dict]:
     return events
 
 
+# Test-only Windows bootstrap. Restore the original stdin inheritance after
+# the owner-pipe fixture caused a capability-probe startup timeout.
+# Arm the stop watcher only inside the server's real ready/cleanup boundary.
+_WINDOWS_TEST_SERVER = """
+import _thread
+from pathlib import Path
+import sys
+import threading
+import time
+
+from serve.server import main
+
+stop_path = Path(sys.argv[1])
+
+def watch_stop():
+    while not stop_path.is_file():
+        time.sleep(0.05)
+    _thread.interrupt_main()
+
+def lifecycle_event(kind, payload):
+    if kind == "ready":
+        threading.Thread(target=watch_stop, name="inkling-test-stop", daemon=True).start()
+
+sys.exit(main(sys.argv[2:], lifecycle_event=lifecycle_event))
+"""
+
+
 class _MockServerHarness:
     def __init__(self, tmp: Path, scripts: list[str], *, parallel: int = 1, delay: float = 0.0):
         self.tmp = tmp
@@ -196,21 +222,21 @@ class _MockServerHarness:
         }), encoding="utf-8")
         self.proc: subprocess.Popen | None = None
         self._stop_output: str | None = None
+        self._stop_path = tmp / "fixture-stop.request"
 
     def __enter__(self):
         env = os.environ.copy()
         env["PYTHONPATH"] = str(TERMINAL)
         env["STRATA_DATA_DIR"] = str(self.tmp / "data")
-        command = [sys.executable, str(TERMINAL / "serve" / "server.py"), "--engine", "strata",
-                   "--config", str(self.cfg_path), "--host", "127.0.0.1", "--port", str(self.port), "--no-api-key"]
-        # Windows terminate() bypasses the server's cleanup. Use its existing
-        # owner pipe instead, so EOF requests a clean engine STOP/QUIT and wait.
-        stdin = None
+        args = ["--engine", "strata", "--config", str(self.cfg_path),
+                "--host", "127.0.0.1", "--port", str(self.port), "--no-api-key"]
         if os.name == "nt":
-            command += ["--owner-fd", "0"]
-            env["STRATA_OWNER_ATTEST_KEY"] = secrets.token_hex(32)
-            stdin = subprocess.PIPE
-        self.proc = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE,
+            if self._stop_path.exists():
+                raise RuntimeError("stale fixture stop request")
+            command = [sys.executable, "-c", _WINDOWS_TEST_SERVER, str(self._stop_path), *args]
+        else:
+            command = [sys.executable, str(TERMINAL / "serve" / "server.py"), *args]
+        self.proc = subprocess.Popen(command, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, env=env)
         deadline = time.time() + 20.0
         while time.time() < deadline:
@@ -223,7 +249,10 @@ class _MockServerHarness:
                     out = self.stop()
                     raise RuntimeError(f"server exited early ({self.proc.returncode}):\n{out[-4000:]}")
                 time.sleep(0.1)
-        self.stop()
+        try:
+            self.stop()
+        except RuntimeError as error:
+            raise RuntimeError("server did not become healthy in time; cleanup failed") from error
         raise RuntimeError("server did not become healthy in time")
 
     def stop(self) -> str:
@@ -233,11 +262,13 @@ class _MockServerHarness:
         if self.proc is None:
             return ""
         proc = self.proc
-        if proc.poll() is None and os.name != "nt":
-            proc.terminate()  # POSIX SIGTERM invokes the server's clean shutdown
+        if proc.poll() is None:
+            if os.name == "nt":
+                self._stop_path.touch()
+            else:
+                proc.terminate()  # POSIX SIGTERM invokes the server's clean shutdown
         try:
-            # communicate closes the owner pipe on Windows and drains stdout
-            # while waiting; no unbounded read() before waiting for exit.
+            # Drain stdout while waiting for the real server cleanup to finish.
             out, _ = proc.communicate(timeout=30)
         except subprocess.TimeoutExpired as error:
             proc.kill()
