@@ -138,6 +138,7 @@ class Ticket:
     state: TicketState = TicketState.QUEUED
     generation: int | None = None
     cancel_requested: bool = False
+    invocation_claimed: bool = False
 
 
 @dataclass(frozen=True)
@@ -702,6 +703,35 @@ class LifecycleCoordinator:
             ticket.state = TicketState.ADMITTED
             ticket.generation = self.engine_generation
             return self._result(ResultCode.OK, "ticket admitted", ticket_id=ticket_id,
+                                execution_id=execution_id, cancel_ticket_ids=cancel_ids)
+
+    def claim_inference(self, ticket_id: str, *, execution_id: str, generation: int) -> Result:
+        """Consume the exact admitted attempt's one invocation permission.
+
+        This is a local linearization point, not native dispatch or evidence
+        of physical start. A hold/fence/expiry before the claim prevents it;
+        an issued claim is never revoked or replayed. The caller must report
+        an exact terminal outcome or preserve uncertainty.
+        """
+        with self._lock:
+            cancel_ids = self._expire_locked()
+            self._cancel_unissued_demand_load_locked()
+            if (not self._physical_evidence_required or not self._valid_id(ticket_id)
+                    or not self._valid_id(execution_id) or type(generation) is not int):
+                return self._result(ResultCode.REFUSED, "strict exact invocation required",
+                                    cancel_ticket_ids=cancel_ids)
+            ticket = self._active_tickets.get(ticket_id)
+            if ticket is None:
+                return self._result(ResultCode.NOT_FOUND, "ticket is not active", cancel_ticket_ids=cancel_ids)
+            if (ticket.execution_id != execution_id or ticket.generation != generation
+                    or generation != self.engine_generation):
+                return self._result(ResultCode.STALE, "invocation identity mismatch", cancel_ticket_ids=cancel_ids)
+            if ticket.state is not TicketState.ADMITTED or ticket.invocation_claimed:
+                return self._result(ResultCode.CONFLICT, "invocation not available", cancel_ticket_ids=cancel_ids)
+            if ticket.cancel_requested or not self._dispatch_allowed():
+                return self._result(ResultCode.REFUSED, "invocation fenced or expired", cancel_ticket_ids=cancel_ids)
+            ticket.invocation_claimed = True
+            return self._result(ResultCode.OK, "exact invocation claimed", ticket_id=ticket_id,
                                 execution_id=execution_id, cancel_ticket_ids=cancel_ids)
 
     def complete_ticket(self, ticket_id: str, *, execution_id: str, generation: int,
@@ -1453,6 +1483,7 @@ class LifecycleCoordinator:
             assert ticket.ticket_id == ticket_id
             assert ticket.state in (TicketState.QUEUED, TicketState.ADMITTED)
             assert ticket.execution_id.startswith(self.incarnation + ":ticket:")
+            assert not ticket.invocation_claimed or ticket.state is TicketState.ADMITTED
             assert type(ticket.size_bytes) is int and ticket.size_bytes > 0
             assert math.isfinite(ticket.deadline)
         if self.operation is not None:

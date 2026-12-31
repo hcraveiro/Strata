@@ -104,6 +104,14 @@ class LifecycleAdapter:
             raise TypeError("an exact ticket attempt is required")
         return self._coordinator.cancel(attempt.ticket_id, execution_id=attempt.execution_id)
 
+    def claim_inference(self, admitted: AdmittedAttempt) -> Result:
+        """One exact invocation permission; never a physical start receipt."""
+        if type(admitted) is not AdmittedAttempt:
+            raise TypeError("an exact admitted attempt is required")
+        return self._coordinator.claim_inference(
+            admitted.attempt.ticket_id, execution_id=admitted.attempt.execution_id,
+            generation=admitted.generation)
+
     def complete(self, admitted: AdmittedAttempt, *, physical_finished: bool, success: bool,
                  uncertain: bool = False, cancelled: bool = False) -> Result:
         if not isinstance(admitted, AdmittedAttempt):

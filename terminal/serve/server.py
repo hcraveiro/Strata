@@ -7831,9 +7831,17 @@ class Service:
                     f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, *, raw=False, _mlr_mock=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+        # Explicit offline-only seam; legacy callers never supply this guard.
+        # It is not a switch for native engines or the live HTTP handlers.
+        if _mlr_mock is not None:
+            from .lifecycle_run import _MockInvocation
+            if type(_mlr_mock) is not _MockInvocation or type(self.engine) is not MockEngine:
+                raise TypeError("MLR mock invocation required")
+            _mlr_mock.validate_entry(self, ids, thinking, tools, max_new, sampling, cancel,
+                                     force, declared_only, deferred, raw)
         raw_budget = (self.reasoning_budget(sampling) if raw and thinking and any(
             (sampling or {}).get(k) is not None for k in
             ("reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens")) else None)
@@ -8019,7 +8027,7 @@ class Service:
         try:
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
-            if not par:
+            if not par and _mlr_mock is None:
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
                 # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
                 # a client that left while queued gives its place up instead of taking the turn only to cancel there
@@ -8061,7 +8069,9 @@ class Service:
                     # #1603: a parallel request stays counted as queued until it is registered as running below -
                     # waiting here for the fifo (an image encode, a /v1/vram resize) left it neither - and one on a
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
-                    if not par:
+                    if _mlr_mock is not None:
+                        _mlr_mock.validate_service(self)
+                    elif not par:
                         self.ensure_loaded()
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
@@ -8126,8 +8136,12 @@ class Service:
                         pass_max = 1 if was_banned_step else (max_new - n)
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
+                        if _mlr_mock is not None:
+                            _mlr_mock.claim(self, prompt, pass_max, cancel, emb)
                         gen = self.engine.generate(prompt, pass_max, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, pass_max, pass_sampling, cancel)
+                        if _mlr_mock is not None:
+                            _mlr_mock.record_generator(gen)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         note = False                    # the landing note is due (reasoning_soft_landing)

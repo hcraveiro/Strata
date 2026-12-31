@@ -1493,5 +1493,186 @@ class PreparedStrictSocketTests(unittest.TestCase):
         self.fixture.infer.assert_not_called()
 
 
+class MockServiceSocketTests(unittest.TestCase):
+    def make_fixture(self):
+        return ExistingHandlerTests.make_fixture(self, guard_timeout=3.0)
+
+    def setUp(self):
+        from .lifecycle_run import MockServiceSource
+        PreparedStrictSocketTests.setUp(self)
+        self.source = MockServiceSource(self.path, self.fixture.options["text_preparer"],
+                                        "real loop answer")
+        self.fixture.options["infer_stream"] = self.source
+
+    def request(self, req=None, route="/v1/chat/completions"):
+        self.fixture.finished.clear()
+        if req is None:
+            req = {"stream": True, "messages": [{"role": "user", "content": "hello"}],
+                   "reasoning_effort": "off", "max_tokens": 64}
+        response = self.fixture.request(route=route, body=json.dumps(req).encode()).getresponse()
+        body = response.read()
+        self.assertTrue(self.fixture.finished.wait(2))
+        self.assertTrue(self.driver.wait_idle(3))
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+        self.assertEqual(self.gate.snapshot()["keys"][0]["inflight"], 0)
+        return response.status, body
+
+    def load(self):
+        self.release.set()
+        self.path.transition(self.transition.UNLOCK)
+        result = self.path.transition(self.transition.LOAD)
+        self.driver.offer(result)
+        self.assertTrue(self.driver.wait_idle(3))
+        self.assertIsNone(self.driver.snapshot()["failure"])
+
+    def admitted(self, ticket_id="direct"):
+        result = self.path.admission.submit(ticket_id, 64, time.monotonic() + 10)
+        self.assertEqual(result.result.code.value, "ok")
+        self.assertIsNotNone(result.admitted)
+        return result.admitted
+
+    def test_real_service_loop_all_three_protocols_without_legacy_admission(self):
+        svc, engine = self.source.service, self.source.engine
+        self.release.set()
+        self.path.transition(self.transition.UNLOCK)
+        fixtures = (
+            ("/v1/chat/completions", {"stream": True, "messages": [{"role": "user", "content": "hello"}],
+                                     "reasoning_effort": "off", "max_tokens": 64}, b"data: [DONE]"),
+            ("/v1/responses", {"stream": True, "input": "hello", "reasoning": {"effort": "off"},
+                                "max_output_tokens": 64}, b"response.completed"),
+            ("/v1/messages", {"stream": True, "messages": [{"role": "user", "content": "hello"}],
+                               "thinking": {"type": "disabled"}, "max_tokens": 64}, b"message_stop"),
+        )
+        with patch.object(svc, "run", side_effect=AssertionError("legacy run")), \
+                patch.object(svc, "prepare", side_effect=AssertionError("legacy preparation")), \
+                patch.object(svc, "ensure_loaded", side_effect=AssertionError("legacy load")), \
+                patch.object(svc, "reserve_inference", side_effect=AssertionError("legacy admission")), \
+                patch.object(svc, "fifo", Mock(spec=["acquire", "release"])) as fifo, \
+                patch.object(engine, "generate", wraps=engine.generate) as generate:
+            for route, req, terminal in fixtures:
+                with self.subTest(route=route):
+                    status, body = self.request(req, route)
+                    self.assertEqual(status, 200)
+                    self.assertIn(terminal, body)
+                    frames = [json.loads(line[6:]) for line in body.splitlines()
+                              if line.startswith(b"data: {")]
+                    self.assertTrue(frames)
+                    # The actual token loop can emit one character per delta.
+                    self.assertIn("real loop answer", "".join(
+                        str(item.get("delta", {}).get("text", "")) if isinstance(item.get("delta"), dict) else
+                        str(item.get("delta", "")) for item in frames) if route != "/v1/chat/completions" else
+                        "".join(c.get("delta", {}).get("content", "") for item in frames
+                                for c in item.get("choices", [])))
+                    self.assertEqual(self.path.snapshot()["active_tickets"], 0)
+                    self.assertEqual(self.path.snapshot()["in_flight"], 0)
+                    self.assertEqual(svc.status["queued"], 0)
+                    self.assertFalse(svc.status["busy"])
+                    self.assertEqual(svc.terminal_requests, {})
+            self.assertEqual(generate.call_count, 3)
+            fifo.acquire.assert_not_called()
+            fifo.release.assert_not_called()
+        self.assertEqual(svc.totals["requests"], 3)
+        self.assertFalse(self.source._failed)
+        self.fixture.infer.assert_not_called()
+
+    def test_invocation_claim_rejects_stale_and_duplicate_attempt(self):
+        from .lifecycle_adapter import AdmittedAttempt, TicketAttempt
+        self.load()
+        admitted = self.admitted()
+        claim = self.path.admission.claim_inference
+        self.assertEqual(claim(AdmittedAttempt(admitted.attempt, admitted.generation + 1)).code.value, "stale")
+        self.assertEqual(claim(AdmittedAttempt(TicketAttempt(admitted.attempt.ticket_id, "stale"),
+                                             admitted.generation)).code.value, "stale")
+        self.assertEqual(claim(admitted).code.value, "ok")
+        self.assertEqual(claim(admitted).code.value, "conflict")
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assertEqual(self.path.admission.complete(admitted, physical_finished=True,
+                                                      success=False).code.value, "ok")
+        self.assertEqual(claim(admitted).code.value, "not_found")
+
+    def test_invocation_claim_is_atomic_across_callers(self):
+        self.load()
+        admitted = self.admitted()
+        barrier = threading.Barrier(3)
+        outcomes = Queue()
+        def claim():
+            barrier.wait(timeout=2)
+            outcomes.put(self.path.admission.claim_inference(admitted).code.value)
+        workers = [threading.Thread(target=claim) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        try:
+            barrier.wait(timeout=2)
+        finally:
+            for worker in workers:
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+        self.assertEqual(sorted([outcomes.get(timeout=1), outcomes.get(timeout=1)]), ["conflict", "ok"])
+        self.assertEqual(self.path.admission.complete(admitted, physical_finished=True,
+                                                      success=False).code.value, "ok")
+
+    def test_invocation_claim_refused_after_hold_or_cancellation(self):
+        self.load()
+        admitted = self.admitted("held")
+        self.path.transition(self.transition.LOCK)
+        self.assertEqual(self.path.admission.claim_inference(admitted).code.value, "refused")
+        self.path.admission.complete(admitted, physical_finished=True, success=False)
+        self.path.transition(self.transition.UNLOCK)
+        admitted = self.admitted("cancelled")
+        self.path.admission.cancel(admitted.attempt)
+        self.assertEqual(self.path.admission.claim_inference(admitted).code.value, "refused")
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.path.admission.complete(admitted, physical_finished=True, success=False)
+
+    def test_mock_backend_failure_does_not_replay_or_release_admitted_work(self):
+        from .lifecycle import ResourceState
+        self.release.set()
+        self.path.transition(self.transition.UNLOCK)
+        def fail(*args, **kwargs):
+            yield ord("x")
+            raise RuntimeError("fixture generation failure")
+        with patch.object(self.source.engine, "generate", side_effect=fail) as generate:
+            status, body = self.request()
+            self.assertEqual(status, 200)
+            self.assertIn(b"uncertain_inference", body)
+            self.assertNotIn(b'"finish_reason": "stop"', body)
+            generate.assert_called_once()
+        self.assertTrue(self.source._failed)
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assertIs(self.path.snapshot()["resource"], ResourceState.UNKNOWN)
+
+    def test_legacy_nonfinite_retry_cannot_issue_second_generation(self):
+        from .lifecycle import ResourceState
+        from .server import EngineNonFinite
+        self.release.set()
+        self.path.transition(self.transition.UNLOCK)
+        def fail(*args, **kwargs):
+            if False:
+                yield None
+            raise EngineNonFinite("fixture nonfinite")
+        with patch.object(self.source.engine, "generate", side_effect=fail) as generate:
+            status, body = self.request()
+            self.assertEqual(status, 200)
+            self.assertIn(b"uncertain_inference", body)
+            self.assertNotIn(b'"finish_reason": "stop"', body)
+            generate.assert_called_once()
+        self.assertTrue(self.source._failed)
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assertIs(self.path.snapshot()["resource"], ResourceState.UNKNOWN)
+
+    def test_mock_guard_refuses_replaced_engine_without_calling_it(self):
+        self.release.set()
+        self.path.transition(self.transition.UNLOCK)
+        replacement = Mock()
+        self.source.service.engine = replacement
+        status, body = self.request()
+        self.assertEqual(status, 200)
+        self.assertIn(b"uncertain_inference", body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        replacement.generate.assert_not_called()
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assertTrue(self.source._failed)
+
+
 if __name__ == "__main__":
     unittest.main()
