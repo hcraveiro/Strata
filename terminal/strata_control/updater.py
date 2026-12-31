@@ -122,7 +122,10 @@ def crash_signal_words(returncode: int | None) -> str | None:
         sig = -rc
         if sig in _POSIX_CRASH_SIGNALS:
             return f"killed by signal {sig} ({_POSIX_CRASH_SIGNALS[sig]})"
-        return None
+        # A signed Windows fatal NTSTATUS can also arrive via cross-platform
+        # logs or mocks. Do not treat ordinary POSIX termination as a crash.
+        if not -0x40000000 <= rc < -0x30000000:
+            return None
     if os.name != "nt" and rc > 128 and (rc - 128) in _POSIX_CRASH_SIGNALS:
         sig = rc - 128
         return f"killed by signal {sig} ({_POSIX_CRASH_SIGNALS[sig]}, exit {rc})"

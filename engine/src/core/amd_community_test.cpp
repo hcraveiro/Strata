@@ -72,7 +72,11 @@ int main() {
         std::string err;
         strata::prefill::rocblas_tuning::Table ok;
         CHECK(ok.load(path, t.arch, t.version, err));
-        CHECK(ok.rows().size() == (std::string(t.arch) == "gfx1031" ? 104u : 112u));
+        // The expanded gfx1030 rocBLAS 5.8.0. table has 255 rows.
+        // Keep exact fixture counts for all four shipped tables.
+        const size_t expected_rows = std::string(t.version) == "5.8.0." ? 255u :
+                                     (std::string(t.arch) == "gfx1031" ? 104u : 112u);
+        CHECK(ok.rows().size() == expected_rows);
         strata::prefill::rocblas_tuning::Table other_version, other_arch;
         CHECK(!other_version.load(path, t.arch, "5.6.0.8d1ae90e", err));   // a non-matching rocBLAS build just does not load
         CHECK(!other_arch.load(path, "gfx1032", t.version, err));
