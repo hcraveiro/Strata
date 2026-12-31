@@ -13,7 +13,7 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: 'ff3b8ef4eed3e32511eda64c6549c6b1b053c88e'
+  SOURCE_SHA: '1c5e20b8a9facafb2e251f0e606e93758b60070f'
   EXPECTED_MLR_TESTS: '208'
 
 jobs:
@@ -100,6 +100,27 @@ jobs:
               if log.is_file():
                   for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
                       print(line.encode("ascii", "backslashreplace").decode("ascii"))
+              sys.exit(0 if rc == 0 else 1)
+          finally:
+              shutil.rmtree(scratch)
+          PY
+      - name: Vision workdir recovery preflight
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib, os, runpy, shutil, sys, tempfile
+          root = pathlib.Path.cwd()
+          check = runpy.run_path(str(root / "tools" / "check"))
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-vision-preflight-", dir=os.environ["RUNNER_TEMP"]))
+          try:
+              ctx = check["Scratch"](str(scratch), True)
+              log = scratch / "vision-preflight.log"
+              cmd = [sys.executable, "-m", "pytest", "-vv", "-p", "no:cacheprovider",
+                     "-o", "faulthandler_timeout=30", "serve/test_vision_workdir.py"]
+              rc, seconds = check["run_cmd"](cmd, str(root / "terminal"), ctx.env(), 120, str(log))
+              print("Vision workdir preflight exit:", rc, "seconds:", round(seconds, 1), flush=True)
+              if log.is_file():
+                  print(log.read_text(encoding="utf-8", errors="replace")[-12000:].encode("ascii", "backslashreplace").decode("ascii"))
               sys.exit(0 if rc == 0 else 1)
           finally:
               shutil.rmtree(scratch)
