@@ -13,7 +13,7 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: 'e77308ac82de566474bca517d58df123dc20eda6'
+  SOURCE_SHA: 'ff3b8ef4eed3e32511eda64c6549c6b1b053c88e'
   EXPECTED_MLR_TESTS: '208'
 
 jobs:
@@ -24,7 +24,7 @@ jobs:
     container:
       image: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
       options: --init
-    timeout-minutes: 150
+    timeout-minutes: 270
     steps:
       - name: Container tools
         run: |
@@ -104,22 +104,25 @@ jobs:
           finally:
               shutil.rmtree(scratch)
           PY
-      - name: tools/check
+      - name: tools/check — all four Linux serve shards
         shell: bash
         env:
           CHECK_ONLY: py-serve
-          CHECK_SHARD: ''
+          PYTEST_ADDOPTS: '-vv'
         run: |
           set -euo pipefail
           scratch=$(mktemp -d "$RUNNER_TEMP/strata-check.XXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
-          rc=0
-          args=(--jobs 1 --strict --timeout-scale 2 --only "$CHECK_ONLY" --scratch "$scratch/check" --json "$scratch/result.json")
-          if [ -n "$CHECK_SHARD" ]; then args+=(--shard "$CHECK_SHARD"); fi
-          python tools/check "${args[@]}" || rc=$?
-          if [ -f "$scratch/result.json" ]; then cat "$scratch/result.json"; else rc=1; fi
-          if [ "$rc" -ne 0 ]; then
-            python - "$scratch/check/py-serve.xml" <<'PY' || true
+          overall=0
+          for shard in 1 2 3 4; do
+            echo "::group::py-serve shard $shard/4"
+            out="$scratch/shard-$shard"
+            mkdir "$out"
+            rc=0
+            python tools/check --jobs 1 --strict --timeout-scale 2 --only "$CHECK_ONLY" --shard "$shard/4" --scratch "$out/check" --json "$out/result.json" || rc=$?
+            if [ -f "$out/result.json" ]; then cat "$out/result.json"; else rc=1; fi
+            if [ "$rc" -ne 0 ]; then
+              python - "$out/check/py-serve.xml" <<'PY' || true
           import pathlib, sys, xml.etree.ElementTree as ET
           report = pathlib.Path(sys.argv[1])
           if not report.is_file():
@@ -135,13 +138,31 @@ jobs:
                           if count <= 20:
                               name = case.get("classname", "") + "." + case.get("name", "")
                               message = detail.get("message", "") + "\n" + (detail.text or "")
-                              print(name, tag, message[-3000:].encode("ascii", "backslashreplace").decode("ascii"))
+                              excerpt = message if len(message) <= 3000 else message[:1500] + "\n...\n" + message[-1500:]
+                              print(name, tag, excerpt.encode("ascii", "backslashreplace").decode("ascii"))
               print("JUnit errors/failures:", count, "(at most 20 printed)")
           except (OSError, ET.ParseError) as exc:
               print("Could not read JUnit diagnostics:", type(exc).__name__)
           PY
-          fi
-          exit "$rc"
+              echo "Last reported test progress (bounded):"
+              python - "$out/check/py-serve.log" <<'PY' || true
+          import collections, pathlib, re, sys
+          path = pathlib.Path(sys.argv[1])
+          if path.is_file():
+              lines = collections.deque(maxlen=20)
+              with path.open(encoding="utf-8", errors="replace") as log:
+                  for line in log:
+                      if re.match(r"^\s*(?:[^\s]+/)?test_[^\s]+\.py::", line):
+                          lines.append(line.strip()[:400])
+              for line in lines:
+                  print(line)
+          PY
+              overall=1
+            fi
+            echo "Shard $shard/4 exit: $rc"
+            echo "::endgroup::"
+          done
+          exit "$overall"
       - name: Clean Python environment
         if: always()
         shell: bash
@@ -307,7 +328,8 @@ jobs:
                           if count <= 20:
                               name = case.get("classname", "") + "." + case.get("name", "")
                               message = detail.get("message", "") + "\n" + (detail.text or "")
-                              print(name, tag, message[-3000:].encode("ascii", "backslashreplace").decode("ascii"))
+                              excerpt = message if len(message) <= 3000 else message[:1500] + "\n...\n" + message[-1500:]
+                              print(name, tag, excerpt.encode("ascii", "backslashreplace").decode("ascii"))
               print("JUnit errors/failures:", count, "(at most 20 printed)")
           except (OSError, ET.ParseError) as exc:
               print("Could not read JUnit diagnostics:", type(exc).__name__)
