@@ -1,4 +1,4 @@
-name: X32-SYNC-04 v0.2.46 integration qualification (fork self-hosted)
+name: X32-SYNC-05C v0.2.48 integration qualification (fork self-hosted)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: '55e967ab440845b7bb306609a9718e7152aaabf3'
+  SOURCE_SHA: 'a69da6b438fe841c08fd2421fbd765e2f252224c'
 
 jobs:
   linux:
@@ -76,7 +76,7 @@ jobs:
           scratch=pathlib.Path(tempfile.mkdtemp(prefix="strata-r7-",dir=os.environ["RUNNER_TEMP"]))
           try:
               ctx=check["Scratch"](str(scratch),True)
-              targets=["terminal/serve/test_slots.py","terminal/serve/test_session_save_retry.py","terminal/serve/test_explicit_spill_telemetry.py","terminal/serve/test_cache_log_clear.py","terminal/serve/test_conv_cache_ink_log.py","terminal/serve/test_conversation_cache_budget.py","terminal/serve/test_shared_kv_err_recovery.py","terminal/serve/test_vision_workdir.py","terminal/tests/terminal/test_qwen4_route_move.py","terminal/tests/terminal/test_v0245_1_h4_hotfixes.py"]
+              targets=["terminal/serve/test_slots.py","terminal/serve/test_session_save_retry.py","terminal/serve/test_explicit_spill_telemetry.py","terminal/serve/test_cache_log_clear.py","terminal/serve/test_conv_cache_ink_log.py","terminal/serve/test_conversation_cache_budget.py","terminal/serve/test_shared_kv_err_recovery.py","terminal/serve/test_vision_workdir.py","terminal/tests/terminal/test_qwen4_route_move.py","terminal/tests/terminal/test_v0245_1_h4_hotfixes.py","terminal/serve/test_vision_elastic.py","terminal/serve/test_v0248_serve_and_tools.py","terminal/tests/terminal/test_v0248_live_p0s.py","terminal/tests/terminal/test_amd_main_cpu_reader.py"]
               report=scratch/"result.xml"
               log=scratch/"result.log"
               cmd=[sys.executable,"-m","pytest","-q","-p","no:cacheprovider","-o","junit_family=xunit2","-o","faulthandler_timeout=0","--tb=short","--junitxml="+str(report),*[str(root/p) for p in targets]]
@@ -88,7 +88,7 @@ jobs:
               skipped=[c for c in cases if c.find("skipped") is not None]
               for c in cases:
                   print("CASE",c.get("classname"),c.get("name"),"FAIL" if c in bad else "SKIP" if c in skipped else "PASS",flush=True)
-              required=["test_explicit_spill_endpoint","test_explicit_spill_result_requires_completed_file_pair","test_explicit_spill_errors_are_redacted_and_classified","test_explicit_spill_bad_protocol_ends_engine","test_explicit_spill_disconnect_retains_fifo_and_recoverable_result","test_explicit_spill_reordered_file_kind_rejected","test_explicit_spill_concurrent_operation_id","test_explicit_spill_rollback_incomplete_is_terminal","test_explicit_spill_inconsistent_terminal_counts_rejected","test_explicit_spill_refreshes_gauges_and_counts_publications_once","test_partial_spill_and_retained_ram_use_absolute_gauges","test_durable_copy_counts_even_if_ram_release_is_refused","test_noop_updates_gauges_without_changing_counters","test_only_complete_exact_lines_are_counted","test_new_engine_start_does_not_replay_previous_spill_counts","test_metrics_reflect_spill_without_inference","test_explicit_spill_reports_protected_snapshots_as_partial","test_explicit_spill_distinguishes_empty_and_complete_results","test_explicit_spill_release_failure_is_not_counted_as_protected"]
+              required=["test_explicit_spill_endpoint","test_explicit_spill_result_requires_completed_file_pair","test_explicit_spill_errors_are_redacted_and_classified","test_explicit_spill_bad_protocol_ends_engine","test_explicit_spill_disconnect_retains_fifo_and_recoverable_result","test_explicit_spill_reordered_file_kind_rejected","test_explicit_spill_concurrent_operation_id","test_explicit_spill_rollback_incomplete_is_terminal","test_explicit_spill_inconsistent_terminal_counts_rejected","test_explicit_spill_refreshes_gauges_and_counts_publications_once","test_partial_spill_and_retained_ram_use_absolute_gauges","test_durable_copy_counts_even_if_ram_release_is_refused","test_noop_updates_gauges_without_changing_counters","test_only_complete_exact_lines_are_counted","test_new_engine_start_does_not_replay_previous_spill_counts","test_metrics_reflect_spill_without_inference","test_explicit_spill_reports_protected_snapshots_as_partial","test_explicit_spill_distinguishes_empty_and_complete_results","test_explicit_spill_release_failure_is_not_counted_as_protected","test_q4_lite_on_demand_across_cuda_hip_sycl_kv_grow_batch_multigpu","test_immediate_post_encode_reclaim_and_warm_keep_gate","test_conversation_spill_persist_not_auto_injected_by_default","test_queued_ping_does_not_leak_active_prompt_progress","test_pictures_use_the_elastic_gpu_reader_on_a_12_gib_card"]
               covered=all(any(c.get("name")==n and c not in bad and c not in skipped for c in cases) for n in required)
               print("SUMMARY",len(cases),"failures",len(bad),"skips",len(skipped),"required coverage",covered,flush=True)
               windows_skips={
@@ -202,7 +202,7 @@ jobs:
           scratch=pathlib.Path(tempfile.mkdtemp(prefix="strata-r7-",dir=os.environ["RUNNER_TEMP"]))
           try:
               ctx=check["Scratch"](str(scratch),True)
-              targets=["terminal/serve/test_slots.py","terminal/serve/test_session_save_retry.py","terminal/serve/test_explicit_spill_telemetry.py","terminal/serve/test_cache_log_clear.py","terminal/serve/test_conv_cache_ink_log.py","terminal/serve/test_conversation_cache_budget.py","terminal/serve/test_shared_kv_err_recovery.py","terminal/serve/test_vision_workdir.py","terminal/tests/terminal/test_qwen4_route_move.py","terminal/tests/terminal/test_v0245_1_h4_hotfixes.py"]
+              targets=["terminal/serve/test_slots.py","terminal/serve/test_session_save_retry.py","terminal/serve/test_explicit_spill_telemetry.py","terminal/serve/test_cache_log_clear.py","terminal/serve/test_conv_cache_ink_log.py","terminal/serve/test_conversation_cache_budget.py","terminal/serve/test_shared_kv_err_recovery.py","terminal/serve/test_vision_workdir.py","terminal/tests/terminal/test_qwen4_route_move.py","terminal/tests/terminal/test_v0245_1_h4_hotfixes.py","terminal/serve/test_vision_elastic.py","terminal/serve/test_v0248_serve_and_tools.py","terminal/tests/terminal/test_v0248_live_p0s.py","terminal/tests/terminal/test_amd_main_cpu_reader.py"]
               report=scratch/"result.xml"
               log=scratch/"result.log"
               cmd=[sys.executable,"-m","pytest","-q","-p","no:cacheprovider","-o","junit_family=xunit2","-o","faulthandler_timeout=0","--tb=short","--junitxml="+str(report),*[str(root/p) for p in targets]]
@@ -214,7 +214,7 @@ jobs:
               skipped=[c for c in cases if c.find("skipped") is not None]
               for c in cases:
                   print("CASE",c.get("classname"),c.get("name"),"FAIL" if c in bad else "SKIP" if c in skipped else "PASS",flush=True)
-              required=["test_explicit_spill_endpoint","test_explicit_spill_result_requires_completed_file_pair","test_explicit_spill_errors_are_redacted_and_classified","test_explicit_spill_bad_protocol_ends_engine","test_explicit_spill_disconnect_retains_fifo_and_recoverable_result","test_explicit_spill_reordered_file_kind_rejected","test_explicit_spill_concurrent_operation_id","test_explicit_spill_rollback_incomplete_is_terminal","test_explicit_spill_inconsistent_terminal_counts_rejected","test_explicit_spill_refreshes_gauges_and_counts_publications_once","test_partial_spill_and_retained_ram_use_absolute_gauges","test_durable_copy_counts_even_if_ram_release_is_refused","test_noop_updates_gauges_without_changing_counters","test_only_complete_exact_lines_are_counted","test_new_engine_start_does_not_replay_previous_spill_counts","test_metrics_reflect_spill_without_inference","test_explicit_spill_reports_protected_snapshots_as_partial","test_explicit_spill_distinguishes_empty_and_complete_results","test_explicit_spill_release_failure_is_not_counted_as_protected"]
+              required=["test_explicit_spill_endpoint","test_explicit_spill_result_requires_completed_file_pair","test_explicit_spill_errors_are_redacted_and_classified","test_explicit_spill_bad_protocol_ends_engine","test_explicit_spill_disconnect_retains_fifo_and_recoverable_result","test_explicit_spill_reordered_file_kind_rejected","test_explicit_spill_concurrent_operation_id","test_explicit_spill_rollback_incomplete_is_terminal","test_explicit_spill_inconsistent_terminal_counts_rejected","test_explicit_spill_refreshes_gauges_and_counts_publications_once","test_partial_spill_and_retained_ram_use_absolute_gauges","test_durable_copy_counts_even_if_ram_release_is_refused","test_noop_updates_gauges_without_changing_counters","test_only_complete_exact_lines_are_counted","test_new_engine_start_does_not_replay_previous_spill_counts","test_metrics_reflect_spill_without_inference","test_explicit_spill_reports_protected_snapshots_as_partial","test_explicit_spill_distinguishes_empty_and_complete_results","test_explicit_spill_release_failure_is_not_counted_as_protected","test_q4_lite_on_demand_across_cuda_hip_sycl_kv_grow_batch_multigpu","test_immediate_post_encode_reclaim_and_warm_keep_gate","test_conversation_spill_persist_not_auto_injected_by_default","test_queued_ping_does_not_leak_active_prompt_progress","test_pictures_use_the_elastic_gpu_reader_on_a_12_gib_card"]
               covered=all(any(c.get("name")==n and c not in bad and c not in skipped for c in cases) for n in required)
               print("SUMMARY",len(cases),"failures",len(bad),"skips",len(skipped),"required coverage",covered,flush=True)
               windows_skips={
@@ -354,7 +354,7 @@ jobs:
               # directory. No public artifact action, archive, or runtime data.
               import json
               runner_root=pathlib.Path(r"C:\github-actions-runner\strata")
-              stage=runner_root/"qualification-artifacts"/("x32-sync-04-q4-lite-cuda13-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
+              stage=runner_root/"qualification-artifacts"/("x32-sync-05-q4-lite-cuda13-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
               assert runner_root.is_dir()
               stage.mkdir(parents=True,exist_ok=False)
               try:
