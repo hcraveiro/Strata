@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from terminal.serve.lifecycle_wait import SSE_KEEPALIVE, WaitStatus, queue_deadline, wait_for_admission
+from .lifecycle_wait import SSE_KEEPALIVE, WaitStatus, queue_deadline, wait_for_admission
 
 
 class Code(Enum):
@@ -152,9 +152,9 @@ class WaitContractTests(unittest.TestCase):
 
 class StrictWaitTests(unittest.TestCase):
     def setUp(self):
-        from terminal.serve.lifecycle import Limits, ResultCode
-        from terminal.serve.lifecycle_evidence import EffectEvidence, OwnershipObservation, ProcessObservation, RecoveryEvidence, ScopeObservation
-        from terminal.serve.lifecycle_transitions import LifecycleTransitions, Transition
+        from .lifecycle import Limits, ResultCode
+        from .lifecycle_evidence import EffectEvidence, OwnershipObservation, ProcessObservation, RecoveryEvidence, ScopeObservation
+        from .lifecycle_transitions import LifecycleTransitions, Transition
         self.code, self.transition = ResultCode, Transition
         self.now = 10.0
         self.clock = lambda: self.now

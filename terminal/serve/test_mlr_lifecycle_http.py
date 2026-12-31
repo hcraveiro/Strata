@@ -6,14 +6,15 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from queue import Queue
+import select
 import socket
 import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from terminal.serve.lifecycle_http import IngressBudget, InferenceReply, guarded_handler, serve_request, _serve_request
+from .lifecycle_http import HeaderReader, IngressBudget, InferenceReply, guarded_handler, serve_request, _serve_request
 
 
 class Code(Enum):
@@ -192,6 +193,38 @@ class SocketFixture:
             raise AssertionError("fixture server did not stop")
 
 
+# Keep inter-byte delays shorter than the I/O stall, but leave enough margin
+# before the absolute deadline that the client never deliberately writes
+# into a closed connection. Read the framed response, not an extra TCP EOF.
+TRICKLE_TIMEOUT = 0.6
+TRICKLE_STALL = 0.3
+
+
+class ObservedClock:
+    """Capture the first server-side monotonic clock call for a single request."""
+    def __init__(self):
+        self.started = threading.Event()
+        self.started_at = None
+
+    def __call__(self):
+        now = time.monotonic()
+        if self.started_at is None:
+            self.started_at = now
+            self.started.set()
+        return now
+
+
+def send_trickle(test, sock, clock, byte):
+    test.assertTrue(clock.started.wait(2), "server did not start its deadline")
+    for offset in (0.15, 0.30, 0.45):
+        left = clock.started_at + offset - time.monotonic()
+        readable, _, _ = select.select([sock], [], [], max(0.0, left))
+        test.assertFalse(readable, "connection ended before scheduled trickle byte")
+        test.assertLess(time.monotonic(), clock.started_at + TRICKLE_TIMEOUT - 0.05,
+                        "test client missed the safe write window")
+        sock.sendall(byte)
+
+
 class HttpSocketTests(unittest.TestCase):
     def setUp(self):
         self.admission = FakeAdmission()
@@ -339,28 +372,27 @@ class HttpSocketTests(unittest.TestCase):
         self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
 
     def test_chunk_size_trickle_consumes_absolute_deadline(self):
-        self.fixture.options["timeout"] = 0.18
-        self.fixture.options["stall"] = 0.1
+        self.assert_trickle_deadline(b"Transfer-Encoding: chunked\r\n", b"1")
+
+    def assert_trickle_deadline(self, framing, byte):
+        clock = ObservedClock()
+        self.fixture.options.update(timeout=TRICKLE_TIMEOUT, stall=TRICKLE_STALL, clock=clock)
         with socket.create_connection(self.fixture.server.server_address, timeout=2) as sock:
             sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: fixture\r\n"
-                         b"Authorization: Bearer fixture\r\nTransfer-Encoding: chunked\r\n\r\n")
-            for _ in range(6):
-                time.sleep(0.045)
-                try:
-                    sock.sendall(b"1")
-                except OSError:
-                    break
-            data = bytearray()
-            while True:
-                try:
-                    piece = sock.recv(4096)
-                except ConnectionResetError:
-                    break
-                if not piece:
-                    break
-                data.extend(piece)
-        self.assertIn(b"request_deadline", data)
+                         b"Authorization: Bearer fixture\r\n" + framing + b"\r\n")
+            send_trickle(self, sock, clock, byte)
+            # A complete Content-Length response does not require the peer to
+            # close its TCP connection gracefully on every supported OS.
+            response = http.client.HTTPResponse(sock)
+            try:
+                response.begin()
+                self.assertEqual(response.status, 429)
+                self.assertEqual(json.loads(response.read())["error"]["code"], "request_deadline")
+            finally:
+                response.close()
+        self.assertTrue(self.fixture.finished.wait(2))
         self.assertEqual(self.admission.calls, [])
+        self.fixture.infer.assert_not_called()
         self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
 
     def test_retained_decoded_allowance_is_enforced(self):
@@ -484,29 +516,7 @@ class HttpSocketTests(unittest.TestCase):
         self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
 
     def test_slow_body_consumes_same_absolute_deadline(self):
-        self.fixture.options["timeout"] = 0.18
-        self.fixture.options["stall"] = 0.1
-        with socket.create_connection(self.fixture.server.server_address, timeout=2) as sock:
-            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: fixture\r\n"
-                         b"Authorization: Bearer fixture\r\nContent-Length: 100\r\n\r\n")
-            # Keep each inter-byte delay below the stall timeout, but do not
-            # finish the body before the request's absolute deadline.
-            for _ in range(5):
-                time.sleep(0.045)
-                try:
-                    sock.sendall(b" ")
-                except OSError:
-                    break
-            data = b""
-            while True:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-            self.assertIn(b"429", data)
-            self.assertIn(b"request_deadline", data)
-        self.assertEqual(self.admission.calls, [])
-        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
+        self.assert_trickle_deadline(b"Content-Length: 100\r\n", b" ")
 
     def test_wrong_backend_receipt_preserves_uncertainty(self):
         self.admission.ready.set()
@@ -580,9 +590,12 @@ class BudgetTests(unittest.TestCase):
 class GuardedSocketTests(unittest.TestCase):
     def setUp(self):
         self.admission = FakeAdmission()
+        self.clock = ObservedClock()
         self.fixture = SocketFixture(SimpleNamespace(admission=self.admission),
-                                     guard=dict(timeout=0.35, max_header_bytes=256, stall=0.1),
+                                     guard=dict(timeout=TRICKLE_TIMEOUT, max_header_bytes=256,
+                                                stall=TRICKLE_STALL, clock=self.clock),
                                      max_connections=1)
+        self.fixture.options["clock"] = self.clock
         self.addCleanup(self.fixture.close)
 
     def raw(self):
@@ -599,7 +612,8 @@ class GuardedSocketTests(unittest.TestCase):
             while piece := sock.recv(4096):
                 data.extend(piece)
         self.assertIn(b"200 OK", data)
-        self.assertLess(self.admission.calls[0][3], start + 0.4)
+        self.assertGreaterEqual(self.clock.started_at, start)
+        self.assertEqual(self.admission.calls[0][3], self.clock.started_at + TRICKLE_TIMEOUT)
         self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
 
     def test_header_budget_closes_without_body_or_admission(self):
@@ -607,25 +621,40 @@ class GuardedSocketTests(unittest.TestCase):
             sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nX-Large: " + b"x" * 512 + b"\r\n\r\n")
             try:
                 self.assertEqual(sock.recv(4096), b"")
-            except ConnectionResetError:
+            except (ConnectionResetError, ConnectionAbortedError):
                 pass
         self.assertEqual(self.admission.calls, [])
         self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
 
     def test_header_trickle_cannot_reset_absolute_deadline(self):
-        with self.raw() as sock:
-            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nX-Slow: ")
-            for _ in range(8):
-                time.sleep(0.06)
-                try:
-                    sock.sendall(b"x")
-                except OSError:
-                    break
+        observations = Queue()
+        original = HeaderReader.readline
+
+        def observe(reader, size=-1):
             try:
-                self.assertEqual(sock.recv(4096), b"")
-            except ConnectionResetError:
-                pass
+                return original(reader, size)
+            except TimeoutError:
+                observations.put_nowait((reader.deadline, reader.clock(),
+                                         reader.connection.gettimeout()))
+                raise
+
+        with patch.object(HeaderReader, "readline", observe):
+            with self.raw() as sock:
+                sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nX-Slow: ")
+                send_trickle(self, sock, self.clock, b"x")
+                try:
+                    self.assertEqual(sock.recv(4096), b"")
+                except (ConnectionResetError, ConnectionAbortedError):
+                    # Only explicit close/reset/abort is permitted here, and
+                    # the server must independently prove a deadline timeout.
+                    pass
+            deadline, observed, read_timeout = observations.get(timeout=2)
+        self.assertEqual(deadline, self.clock.started_at + TRICKLE_TIMEOUT)
+        self.assertGreaterEqual(observed, deadline)
+        self.assertLess(read_timeout, TRICKLE_STALL)
         self.assertEqual(self.admission.calls, [])
+        self.fixture.infer.assert_not_called()
+        self.assertEqual(self.fixture.budget.snapshot(), (0, 0))
 
     def test_connection_limit_rejects_second_before_header_parse(self):
         with self.raw() as first:
@@ -642,7 +671,7 @@ class GuardedSocketTests(unittest.TestCase):
             with self.raw() as second:
                 try:
                     self.assertEqual(second.recv(1), b"")
-                except ConnectionResetError:
+                except (ConnectionResetError, ConnectionAbortedError):
                     pass
         self.assertEqual(self.admission.calls, [])
 
@@ -660,9 +689,9 @@ class GuardedSocketTests(unittest.TestCase):
 
 class StrictSocketTests(unittest.TestCase):
     def setUp(self):
-        from terminal.serve.lifecycle import Limits
-        from terminal.serve.lifecycle_evidence import EffectEvidence, OwnershipObservation, ProcessObservation, RecoveryEvidence, ScopeObservation
-        from terminal.serve.lifecycle_transitions import LifecycleTransitions, Transition
+        from .lifecycle import Limits
+        from .lifecycle_evidence import EffectEvidence, OwnershipObservation, ProcessObservation, RecoveryEvidence, ScopeObservation
+        from .lifecycle_transitions import LifecycleTransitions, Transition
         self.transition = Transition
         self.entered, self.release = threading.Event(), threading.Event()
         self.addCleanup(self.release.set)
@@ -728,7 +757,7 @@ class StrictSocketTests(unittest.TestCase):
 
 class ExistingHandlerTests(StrictSocketTests):
     def make_fixture(self):
-        from terminal.serve.server import make_handler, _ChunkedWriter
+        from .server import make_handler, _ChunkedWriter
         self.svc = SimpleNamespace(api_key="fixture", host_names={"fixture", "127.0.0.1", "localhost"},
                                    allowed_hosts=[], trusted_origins=[], cors_origins=[])
         return SocketFixture(self.path, strict=True, existing=(make_handler(self.svc), _ChunkedWriter),

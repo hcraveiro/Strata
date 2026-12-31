@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from terminal.serve.lifecycle_executor import EffectExecutor, PhysicalOutcome
+from .lifecycle_executor import EffectExecutor, PhysicalOutcome
 
 
 class Code(Enum):
@@ -196,7 +196,7 @@ class ExecutorBoundaryTests(unittest.TestCase):
 
 class CoordinatorExecutorTests(unittest.TestCase):
     def make(self, loaded=False):
-        from terminal.serve.lifecycle import LifecycleCoordinator, Limits, Residency, ResourceState
+        from .lifecycle import LifecycleCoordinator, Limits, Residency, ResourceState
         return LifecycleCoordinator(limits=Limits(4, 20), clock=lambda: 10.0,
                                     residency=Residency.LOADED if loaded else Residency.UNLOADED,
                                     resource=ResourceState.OWNED if loaded else ResourceState.NOT_OWNED)
@@ -223,7 +223,7 @@ class CoordinatorExecutorTests(unittest.TestCase):
         self.assertEqual(calls, [effect])
 
     def test_real_duplicate_dispatch_and_hold(self):
-        from terminal.serve.lifecycle import Admission, Residency, ResultCode
+        from .lifecycle import Admission, Residency, ResultCode
         c = self.make()
         effect, = c.load().effects
         entered, release = Event(), Event()
@@ -272,7 +272,7 @@ class CoordinatorExecutorTests(unittest.TestCase):
         self.assertTrue(observed.is_set())
 
     def test_partial_teardown_unverified_fences_remaining_grant(self):
-        from terminal.serve.lifecycle import RecoveryState, Residency
+        from .lifecycle import RecoveryState, Residency
         c = self.make(loaded=True)
         engine, vision = c.lock_drain_unload().effects
         backend = Mock(side_effect=lambda e: PhysicalOutcome(e, False, None))
@@ -294,7 +294,7 @@ class CoordinatorExecutorTests(unittest.TestCase):
         backend.assert_not_called()
 
     def test_timeout_and_late_result_remain_uncertain_no_replay(self):
-        from terminal.serve.lifecycle import RecoveryState, Residency, ResultCode
+        from .lifecycle import RecoveryState, Residency, ResultCode
         c = self.make()
         effect, = c.load().effects
         def backend(e):
@@ -309,7 +309,7 @@ class CoordinatorExecutorTests(unittest.TestCase):
         self.assertIs(c.recovery, RecoveryState.FENCED)
 
     def test_exception_fences_even_after_operation_timeout(self):
-        from terminal.serve.lifecycle import RecoveryState, Residency
+        from .lifecycle import RecoveryState, Residency
         c = self.make()
         effect, = c.load().effects
         def backend(e):
@@ -322,7 +322,7 @@ class CoordinatorExecutorTests(unittest.TestCase):
         self.assertIs(c.recovery, RecoveryState.FENCED)
 
     def test_unverified_report_survives_matching_completion(self):
-        from terminal.serve.lifecycle import RecoveryState, Residency, ResultCode
+        from .lifecycle import RecoveryState, Residency, ResultCode
         c = self.make()
         effect, = c.load().effects
         runner = EffectExecutor(c, lambda e: PhysicalOutcome(e, False, None))
@@ -333,7 +333,7 @@ class CoordinatorExecutorTests(unittest.TestCase):
         self.assertIs(c.recovery, RecoveryState.FENCED)
 
     def test_successful_teardown_requires_both_receipts(self):
-        from terminal.serve.lifecycle import ResourceState, ResultCode
+        from .lifecycle import ResourceState, ResultCode
         c = self.make(loaded=True)
         effects = c.lock_drain_unload().effects
         runner = EffectExecutor(c, lambda e: PhysicalOutcome(e, True, True))
@@ -346,18 +346,18 @@ class CoordinatorExecutorTests(unittest.TestCase):
 
 class InvocationRecoveryTests(unittest.TestCase):
     def make(self, **kw):
-        from terminal.serve.lifecycle import LifecycleCoordinator, Limits
+        from .lifecycle import LifecycleCoordinator, Limits
         return LifecycleCoordinator(limits=Limits(4, 20, max_operation_receipts=2),
                                     clock=lambda: 10.0, **kw)
 
     def reconcile_unloaded(self, c, **kw):
-        from terminal.serve.lifecycle import RecoveryState, Residency, ResourceState
+        from .lifecycle import RecoveryState, Residency, ResourceState
         return c.reconcile(manual_hold=False, residency=Residency.UNLOADED,
                            resource=ResourceState.NOT_OWNED, recovery=RecoveryState.RECONCILED,
                            engine_generation=c.snapshot()["engine_generation"], **kw)
 
     def test_closed_recovery_blocks_new_invocations_and_raw_authorization(self):
-        from terminal.serve.lifecycle import Admission, ResultCode
+        from .lifecycle import Admission, ResultCode
         c = self.make()
         effect, = c.load().effects
         owner = c.begin_effect_recovery()
@@ -407,7 +407,7 @@ class InvocationRecoveryTests(unittest.TestCase):
             c.seal_effect_recovery(object())
 
     def test_pre_authorization_invocation_blocks_sealing(self):
-        from terminal.serve.lifecycle import ResultCode
+        from .lifecycle import ResultCode
         c = self.make()
         effect, = c.load().effects
         token = c.begin_effect_invocation(effect)
@@ -421,7 +421,7 @@ class InvocationRecoveryTests(unittest.TestCase):
         self.assertIsNotNone(c.seal_effect_recovery(owner))
 
     def test_grant_owner_cannot_be_substituted_and_unreported_grant_fences(self):
-        from terminal.serve.lifecycle import RecoveryState, ResultCode
+        from .lifecycle import RecoveryState, ResultCode
         c = self.make()
         effect, = c.load().effects
         first = c.begin_effect_invocation(effect)
@@ -440,7 +440,7 @@ class InvocationRecoveryTests(unittest.TestCase):
         self.assertIsNotNone(c.seal_effect_recovery(owner))
 
     def test_timeout_does_not_drain_blocked_backend(self):
-        from terminal.serve.lifecycle import ResultCode
+        from .lifecycle import ResultCode
         c = self.make()
         effect, = c.load().effects
         entered, release = Event(), Event()
@@ -469,7 +469,7 @@ class InvocationRecoveryTests(unittest.TestCase):
                                              all_effects_resolved=True).code, ResultCode.OK)
 
     def test_late_evidence_invalidates_recovery_seal(self):
-        from terminal.serve.lifecycle import ResultCode
+        from .lifecycle import ResultCode
         c = self.make()
         effect, = c.load().effects
         owner = c.begin_effect_recovery()
@@ -483,7 +483,7 @@ class InvocationRecoveryTests(unittest.TestCase):
                                              all_effects_resolved=True).code, ResultCode.OK)
 
     def test_reentrant_recovery_refuses_seal_without_deadlock(self):
-        from terminal.serve.lifecycle import ResultCode
+        from .lifecycle import ResultCode
         c = self.make()
         effect, = c.load().effects
         owners = []

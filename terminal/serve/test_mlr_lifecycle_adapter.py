@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from terminal.serve.lifecycle_adapter import (
+from .lifecycle_adapter import (
     AdmissionDecision,
     AdmittedAttempt,
     LifecycleAdapter,
@@ -109,13 +109,13 @@ class AdapterBoundaryTests(unittest.TestCase):
 
 class CoordinatorContractTests(unittest.TestCase):
     def setUp(self):
-        from terminal.serve.lifecycle import LifecycleCoordinator, Limits, Residency, ResourceState
+        from .lifecycle import LifecycleCoordinator, Limits, Residency, ResourceState
         self.coordinator = LifecycleCoordinator(limits=Limits(4, 20, 1, 1, 4), clock=lambda: 10.0,
                                                 residency=Residency.LOADED, resource=ResourceState.OWNED)
         self.adapter = LifecycleAdapter(self.coordinator)
 
     def test_evicted_attempt_cannot_complete_or_cancel_reused_id(self):
-        from terminal.serve.lifecycle import ResultCode
+        from .lifecycle import ResultCode
         old = self.adapter.submit("a", 1, 30).admitted
         self.adapter.complete(old, physical_finished=True, success=True)
         other = self.adapter.submit("b", 1, 30).admitted
@@ -128,7 +128,7 @@ class CoordinatorContractTests(unittest.TestCase):
         self.assertIs(self.adapter.complete(new, physical_finished=True, success=True).code, ResultCode.OK)
 
     def test_hold_queue_fake_spawn_and_admission(self):
-        from terminal.serve.lifecycle import LifecycleCoordinator, Limits, ResultCode, Residency
+        from .lifecycle import LifecycleCoordinator, Limits, ResultCode, Residency
         c = LifecycleCoordinator(limits=Limits(4, 20), clock=lambda: 10.0)
         adapter = LifecycleAdapter(c)
         c.lock()
@@ -146,7 +146,7 @@ class CoordinatorContractTests(unittest.TestCase):
         self.assertEqual(admitted.generation, effect.generation)
 
     def test_cancel_and_uncertain_completion_cannot_release_in_flight(self):
-        from terminal.serve.lifecycle import ResultCode
+        from .lifecycle import ResultCode
         admitted = self.adapter.submit("a", 1, 30).admitted
         self.assertIs(self.adapter.cancel(admitted.attempt).code, ResultCode.PENDING)
         self.assertEqual(self.adapter.pending_cancellations(), (admitted.attempt,))

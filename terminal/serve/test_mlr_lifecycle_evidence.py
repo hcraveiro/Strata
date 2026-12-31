@@ -3,7 +3,7 @@
 from dataclasses import dataclass, replace
 import unittest
 
-from terminal.serve.lifecycle_evidence import (
+from .lifecycle_evidence import (
     EffectEvidence, OwnershipObservation as Ownership, ProcessObservation as Process,
     RecoveryEvidence, ScopeObservation, classify_effect, verified_unloaded_recovery,
 )
@@ -77,11 +77,11 @@ class EvidenceTests(unittest.TestCase):
 
 class StrictLifecycleEvidenceTests(unittest.TestCase):
     def make(self):
-        from terminal.serve.lifecycle import LifecycleCoordinator, Limits
+        from .lifecycle import LifecycleCoordinator, Limits
         return LifecycleCoordinator.for_physical_evidence(limits=Limits(4, 20), clock=lambda: 10.0)
 
     def reconcile(self, c, evidence, **overrides):
-        from terminal.serve.lifecycle import RecoveryState, Residency, ResourceState
+        from .lifecycle import RecoveryState, Residency, ResourceState
         args = dict(manual_hold=False, residency=Residency.UNLOADED, resource=ResourceState.NOT_OWNED,
                     recovery=RecoveryState.RECONCILED, engine_generation=c.snapshot()["engine_generation"] + 1,
                     quiescence_proven=True, all_effects_resolved=True, recovery_token=evidence.seal,
@@ -95,7 +95,7 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
         return RecoveryEvidence(c.incarnation, seal, c.snapshot()["engine_generation"], all_released())
 
     def test_fresh_coordinator_fenced_and_hold_survives_recovery(self):
-        from terminal.serve.lifecycle import Admission, RecoveryState, ResultCode
+        from .lifecycle import Admission, RecoveryState, ResultCode
         c = self.make()
         self.assertTrue(c.manual_hold)
         self.assertIs(c.recovery, RecoveryState.FENCED)
@@ -109,7 +109,7 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
         self.assertIs(c.admission, Admission.OPEN)
 
     def test_invalidated_seal_and_replacement_reject_old_evidence(self):
-        from terminal.serve.lifecycle import Effect, ResultCode
+        from .lifecycle import Effect, ResultCode
         c = self.make()
         owner = c.begin_effect_recovery()
         seal = c.seal_effect_recovery(owner)
@@ -123,8 +123,8 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
                       ResultCode.REFUSED)
 
     def test_boolean_only_outcome_cannot_prove_ownership(self):
-        from terminal.serve.lifecycle import RecoveryState, ResultCode
-        from terminal.serve.lifecycle_executor import EffectExecutor, PhysicalOutcome
+        from .lifecycle import RecoveryState, ResultCode
+        from .lifecycle_executor import EffectExecutor, PhysicalOutcome
         c = self.make()
         self.reconcile(c, self.recover(c))
         c.unlock()
@@ -134,8 +134,8 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
         self.assertIs(c.recovery, RecoveryState.FENCED)
 
     def test_typed_spawn_and_teardown_require_exact_evidence(self):
-        from terminal.serve.lifecycle import ResourceState, ResultCode
-        from terminal.serve.lifecycle_executor import EffectExecutor
+        from .lifecycle import ResourceState, ResultCode
+        from .lifecycle_executor import EffectExecutor
         c = self.make()
         self.reconcile(c, self.recover(c))
         c.unlock()
@@ -151,8 +151,8 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
         self.assertTrue(c.manual_hold)
 
     def test_stale_effect_and_partial_evidence_fence(self):
-        from terminal.serve.lifecycle import RecoveryState, ResultCode
-        from terminal.serve.lifecycle_executor import EffectExecutor
+        from .lifecycle import RecoveryState, ResultCode
+        from .lifecycle_executor import EffectExecutor
         c = self.make()
         self.reconcile(c, self.recover(c))
         c.unlock()
@@ -164,8 +164,8 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
 
 
     def test_teardown_never_created_cannot_replace_previously_ready_process(self):
-        from terminal.serve.lifecycle import ProcessObservation, RecoveryState, ResultCode
-        from terminal.serve.lifecycle_executor import EffectExecutor
+        from .lifecycle import ProcessObservation, RecoveryState, ResultCode
+        from .lifecycle_executor import EffectExecutor
         c = self.make()
         self.reconcile(c, self.recover(c))
         c.unlock()
@@ -182,8 +182,8 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
         self.assertFalse(forged.execute(vision).dispatched)
 
     def test_teardown_rejects_different_scope_identity(self):
-        from terminal.serve.lifecycle import RecoveryState, ResultCode
-        from terminal.serve.lifecycle_executor import EffectExecutor
+        from .lifecycle import RecoveryState, ResultCode
+        from .lifecycle_executor import EffectExecutor
         c = self.make()
         self.reconcile(c, self.recover(c))
         c.unlock()
@@ -198,8 +198,8 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
         self.assertFalse(runner.execute(vision).dispatched)
 
     def test_recovery_rejects_never_created_for_previously_ready_scope(self):
-        from terminal.serve.lifecycle import ProcessObservation, ResultCode
-        from terminal.serve.lifecycle_executor import EffectExecutor
+        from .lifecycle import ProcessObservation, ResultCode
+        from .lifecycle_executor import EffectExecutor
         c = self.make()
         self.reconcile(c, self.recover(c))
         c.unlock()
@@ -216,7 +216,7 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
         self.assertIs(self.reconcile(c, recovery).code, ResultCode.REFUSED)
 
     def test_strict_recovery_requires_all_scopes_and_new_generation(self):
-        from terminal.serve.lifecycle import ResultCode
+        from .lifecycle import ResultCode
         c = self.make()
         evidence = self.recover(c)
         self.assertIs(self.reconcile(c, replace(evidence, observations=(released("engine"),))).code,
@@ -225,7 +225,7 @@ class StrictLifecycleEvidenceTests(unittest.TestCase):
         self.assertIs(self.reconcile(c, evidence).code, ResultCode.OK)
 
     def test_replacement_does_not_unlock_before_reconciliation(self):
-        from terminal.serve.lifecycle import ResultCode
+        from .lifecycle import ResultCode
         c = self.make()
         self.assertIs(c.unlock().code, ResultCode.REFUSED)
         self.assertTrue(c.manual_hold)

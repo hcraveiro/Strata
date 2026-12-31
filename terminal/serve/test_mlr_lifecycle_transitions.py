@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from terminal.serve.lifecycle_transitions import LifecycleTransitions, Transition, _dispatch_reserved
+from .lifecycle_transitions import LifecycleTransitions, Transition, _dispatch_reserved
 
 
 class Code(Enum):
@@ -102,8 +102,8 @@ class BatchContractTests(unittest.TestCase):
 
 class StrictTransitionTests(unittest.TestCase):
     def setUp(self):
-        from terminal.serve.lifecycle import Limits, ResultCode
-        from terminal.serve.lifecycle_evidence import EffectEvidence, OwnershipObservation, ProcessObservation, ScopeObservation
+        from .lifecycle import Limits, ResultCode
+        from .lifecycle_evidence import EffectEvidence, OwnershipObservation, ProcessObservation, ScopeObservation
         self.code = ResultCode
         self.evidence = EffectEvidence
         self.ownership = OwnershipObservation
@@ -122,7 +122,7 @@ class StrictTransitionTests(unittest.TestCase):
         return self.evidence(effect, True, observations)
 
     def recovery_evidence(self):
-        from terminal.serve.lifecycle_evidence import RecoveryEvidence
+        from .lifecycle_evidence import RecoveryEvidence
         owner = self.path.begin_recovery()
         seal = self.path.seal_recovery(owner)
         snapshot = self.path.snapshot()
@@ -205,7 +205,7 @@ class StrictTransitionTests(unittest.TestCase):
         self.backend.assert_called_once_with(waiting.result.effects[0])
 
     def test_recovery_requires_terminal_ticket_evidence_and_blocks_drain(self):
-        from terminal.serve.lifecycle import TerminalTicketEvidence, TicketState
+        from .lifecycle import TerminalTicketEvidence, TicketState
         self.loaded()
         live = self.path.admission.submit("live", 1, 30).admitted
         combined = self.path.transition(Transition.LOCK_DRAIN_UNLOAD)
@@ -228,7 +228,7 @@ class StrictTransitionTests(unittest.TestCase):
         self.backend.assert_called_once_with(reservation.effects[0])
 
     def test_combined_drain_waits_for_exact_admitted_completion(self):
-        from terminal.serve.lifecycle import ResourceState
+        from .lifecycle import ResourceState
         self.loaded()
         admitted = self.path.admission.submit("live", 1, 30).admitted
         combined = self.path.transition(Transition.LOCK_DRAIN_UNLOAD)
@@ -280,7 +280,7 @@ class StrictTransitionTests(unittest.TestCase):
         self.assertEqual(self.path.admission.admit_next().admitted.attempt, waiting.attempt)
 
     def test_partial_teardown_fences_and_stops_before_second_effect(self):
-        from terminal.serve.lifecycle import ResourceState
+        from .lifecycle import ResourceState
         self.loaded()
         self.backend.side_effect = lambda e: self.evidence(e, True, (replace(self.scope(e.resource), complete_scope=False),))
         unload = self.path.transition(Transition.LOCK_DRAIN_UNLOAD)
@@ -313,7 +313,7 @@ class StrictTransitionTests(unittest.TestCase):
         self.assertIs(self.path.transition(Transition.UNLOCK).code, self.code.REFUSED)
 
     def test_recovery_seal_cannot_be_reused_and_fences_control_demand(self):
-        from terminal.serve.lifecycle import Fence
+        from .lifecycle import Fence
         evidence = self.recovery_evidence()
         self.assertIs(self.path.reconcile_unloaded(evidence, manual_hold=False).code, self.code.OK)
         self.assertIs(self.path.reconcile_unloaded(evidence, manual_hold=False).code, self.code.REFUSED)

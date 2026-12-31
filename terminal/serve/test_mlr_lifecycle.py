@@ -3,7 +3,7 @@
 from threading import Barrier, Thread
 import unittest
 
-from terminal.serve.lifecycle import (
+from .lifecycle import (
     Admission,
     Effect,
     EffectReceipt,
