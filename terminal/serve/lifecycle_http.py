@@ -380,18 +380,38 @@ class IncrementalStream:
     def error(self, failure):
         if self.terminal_started or self.write_failed:
             return
+        deadline = self.wire.clock() + self.wire.stall
         if not self.created:
-            self.wire.error(self.protocol, failure)
+            kind = "rate_limit_error" if failure.status == 429 else (
+                "invalid_request_error" if failure.status < 500 else "server_error")
+            error = {"type": kind, "code": failure.code,
+                     "message": failure.code.replace("_", " ")}
+            payload = {"error": error}
+            if self.protocol == "anthropic":
+                error["type"] = {"server_error": "api_error",
+                                 "invalid_request_error": "invalid_request_error"}.get(kind, kind)
+                payload["type"] = "error"
+            elif self.protocol == "responses":
+                payload = {"type": "error", "code": failure.code,
+                           "message": error["message"], "param": None, "sequence_number": 0}
+            frame = ((b"event: error\n" if self.protocol not in ("chat", "completions") else b"")
+                     + b"data: " + json.dumps(payload).encode() + b"\n\n")
+            if self.protocol in ("chat", "completions"):
+                frame += b"data: [DONE]\n\n"
+            if self.sent + len(frame) > self.maximum:
+                return
+            self.terminal_started = True
+            self.wire.write(frame, deadline)
+            self.wire.finish(deadline)
             return
         # A real response object already exists: use the same failed event
-        # builder as the production Responses handler. Bound this separate
-        # terminal error attempt; if its snapshot is too large, close instead.
+        # builder as the production Responses handler. Count it against the
+        # same cumulative serialized-byte limit; close instead if it cannot fit.
         event = self.asm.failed(failure.code.replace("_", " "), "server_error")
         frame = self.frame(event, event["type"])
-        if len(frame) > self.maximum:
+        if self.sent + len(frame) > self.maximum:
             return
         self.terminal_started = True
-        deadline = self.wire.clock() + self.wire.stall
         self.wire.write(frame, deadline)
         self.wire.finish(deadline)
 

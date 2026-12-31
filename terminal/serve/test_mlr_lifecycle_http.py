@@ -910,6 +910,23 @@ class IncrementalSocketTests(unittest.TestCase):
         self.assertNotIn(b'"finish_reason": "stop"', body)
         self.assert_completion(False, False)
 
+    def test_stream_error_frame_counts_against_cumulative_output_limit(self):
+        self.fixture.options["max_reply"] = 900
+        def produce(admitted, stopped):
+            yield self.Event("content", "x" * 400)
+            raise RuntimeError("fixture fault after a bounded delta")
+        self.use_source(produce)
+        response = self.fixture.request(stream=True).getresponse()
+        self.assertEqual(response.status, 200)
+        try:
+            body = response.read()
+        except http.client.IncompleteRead as error:
+            body = error.partial
+        self.assertIn(b'"content": "' + b"x" * 400, body)
+        self.assertNotIn(b"data: [DONE]", body)
+        self.assertNotIn(b"fixture_fault", body)
+        self.assert_completion(False, False)
+
     def test_terminal_group_limit_does_not_send_partial_success(self):
         self.fixture.options["max_reply"] = 600
         def produce(admitted, stopped):
