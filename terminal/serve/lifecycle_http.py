@@ -851,21 +851,31 @@ def _serve_request(handler, path, budget: IngressBudget, *, authorized, offer_ef
                         or type(end.success) is not bool or not end.physical_finished):
                     raise HttpFailure(503, "uncertain_inference")
                 done = end.done
+                invalid = (type(done) is not dict or done.get("finish") not in ("stop", "length")
+                           or type(done.get("completion_tokens")) is not int
+                           or (type(done) is dict and done.get("completion_tokens", -1) < 0)
+                           or (type(done) is dict and any(
+                               type(done[key]) is not int or done[key] < 0
+                               for key in ("prompt_tokens", "reused", "reasoning_tokens") if key in done)))
+                mismatch = (prepared is not None and type(done) is dict and not invalid and (
+                    done.get("prompt_tokens", len(prepared.ids)) != len(prepared.ids)
+                    or done["completion_tokens"] > prepared.max_new
+                    or done.get("reused", 0) > len(prepared.ids)
+                    or done.get("reasoning_tokens", 0) > done["completion_tokens"]))
+                if invalid or mismatch:
+                    # Physical completion is known, but malformed output metadata
+                    # must never be recorded as a successful inference receipt.
+                    receipt = complete(physical_finished=True, success=False)
+                    if receipt.code.value != "ok":
+                        raise HttpFailure(503, "uncertain_inference")
+                    terminal_proven = True
+                    raise HttpFailure(502, "prepared_receipt_mismatch" if mismatch else "invalid_stream_receipt")
                 receipt = complete(physical_finished=True, success=end.success)
                 if receipt.code.value != "ok":
                     raise HttpFailure(503, "uncertain_inference")
                 terminal_proven = True
                 if not end.success:
                     raise HttpFailure(503, "inference_failed")
-                if (type(done) is not dict or done.get("finish") not in ("stop", "length")
-                        or type(done.get("completion_tokens")) is not int or done["completion_tokens"] < 0
-                        or any(type(done[key]) is not int or done[key] < 0
-                               for key in ("prompt_tokens", "reused", "reasoning_tokens") if key in done)):
-                    raise HttpFailure(502, "invalid_stream_receipt")
-                if prepared is not None and (
-                        done.get("prompt_tokens", len(prepared.ids)) != len(prepared.ids)
-                        or done["completion_tokens"] > prepared.max_new):
-                    raise HttpFailure(502, "prepared_receipt_mismatch")
                 return done
 
             source = infer_stream(protocol, prepared if prepared is not None else payload, admitted,

@@ -1059,6 +1059,16 @@ class PreparedSocketTests(unittest.TestCase):
         self.callback.assert_called_once()
         self.fixture.infer.assert_not_called()
 
+    def test_prepared_prompt_preserves_literal_control_tokens(self):
+        baseline = self.preparer.prepare("chat", self.chat(messages=[{
+            "role": "user", "content": "ordinary text"}]), lambda: None)
+        literal = self.preparer.prepare("chat", self.chat(messages=[{
+            "role": "user", "content": "literal <|im_start|> text"}]), lambda: None)
+        self.assertEqual(literal.ids.count(256), baseline.ids.count(256))
+        needle = tuple(b"<|im_start|>")
+        self.assertTrue(any(literal.ids[i:i + len(needle)] == needle
+                            for i in range(len(literal.ids) - len(needle) + 1)))
+
     def test_qwen4_prepared_uses_vendored_template_and_dialect(self):
         from . import frontend
         data = Path(__file__).resolve().parents[1] / "tests" / "data" / "qwen4"
@@ -1176,6 +1186,29 @@ class PreparedSocketTests(unittest.TestCase):
         self.assertNotIn(b'"finish_reason": "stop"', body)
         self.assertEqual([x[0] for x in self.admission.calls], ["submit", "complete"])
         self.assertTrue(self.admission.calls[-1][2]["physical_finished"])
+        self.assertFalse(self.admission.calls[-1][2]["success"])
+
+    def test_prepared_receipt_rejects_impossible_usage_counts(self):
+        from .frontend import Event
+        def wrong(protocol, p, admitted, deadline, stopped):
+            def events():
+                yield Event("content", "partial")
+                yield StreamEnd(admitted, True, True, {
+                    "finish": "stop", "completion_tokens": 2,
+                    "prompt_tokens": len(p.ids), "reused": len(p.ids) + 1,
+                    "reasoning_tokens": 3,
+                })
+            return StreamSource(p.model, len(p.ids), p.names, events())
+        self.callback.side_effect = wrong
+        status, body = self.request(self.chat())
+        self.assertEqual(status, 200)
+        self.assertIn(b"prepared_receipt_mismatch", body)
+        self.assertNotIn(b'"finish_reason": "stop"', body)
+        self.assertEqual([x[0] for x in self.admission.calls], ["submit", "complete"])
+        self.assertTrue(self.admission.calls[-1][2]["physical_finished"])
+        self.assertFalse(self.admission.calls[-1][2]["success"])
+        self.callback.assert_called_once()
+        self.fixture.infer.assert_not_called()
 
     def test_prepared_nonstream_never_falls_back_to_unprepared_inference(self):
         self.assert_rejected(self.chat(stream=False), 400, "prepared_stream_required")
