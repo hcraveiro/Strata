@@ -2,6 +2,7 @@ name: Portable monitor client
 
 on:
   push:
+    branches: [main]
     paths:
       - .github/workflows/terminal-portable-monitor.yml
       - tools/packaging/monitor_bundle.py
