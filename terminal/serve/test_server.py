@@ -2358,6 +2358,15 @@ class SamplingKeys(unittest.TestCase):
         for keep in ({}, {"seed": 0}, {"seed": -2}, {"seed": "-1"}):
             self.assertFalse([x for x in self.keys(temperature=0.7, **keep) if x.startswith("seed=")], keep)
 
+    def test_fresh_seed_is_independent_of_wall_clock(self):
+        from unittest import mock
+        with mock.patch("serve.server.time.time_ns", return_value=123), \
+                mock.patch("serve.server.secrets.randbelow", side_effect=[0, 0x7ffffffffffffffe]) as draw:
+            self.assertIn("seed=1", self.keys(seed=-1))
+            self.assertIn("seed=9223372036854775807", self.keys(seed=-1))
+            self.assertIn("seed=42", self.keys(seed=42))
+            self.assertEqual(draw.call_args_list, [mock.call(0x7fffffffffffffff)] * 2)
+
     def test_top_k(self):
         self.assertIn("top_k=10", self.keys(temperature=0.7, top_k=10))
         self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=64))

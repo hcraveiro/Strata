@@ -113,12 +113,16 @@ class EncoderFailureHTTP(unittest.TestCase):
                              'elastic': True}, lazy=True)
             self.addCleanup(vision.unload)
             self.svc.vision = vision
+            # A real Vision validates every image before starting the encoder.
+            # Use a valid 1x1 RGB PNG, not the one-byte fake used by ElasticVision.
+            png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC'
             cases = [
-                ('/v1/chat/completions', self.chat_picture()),
+                ('/v1/chat/completions', {'model': 'm', 'max_tokens': 8, 'messages': [{'role': 'user', 'content': [
+                    {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + png}}]}]}),
                 ('/v1/messages', {'model': 'm', 'max_tokens': 8, 'messages': [{'role': 'user', 'content': [
-                    {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'eA=='}}]}]}),
+                    {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': png}}]}]}),
                 ('/v1/responses', {'model': 'm', 'max_output_tokens': 8, 'input': [{'role': 'user', 'content': [
-                    {'type': 'input_image', 'image_url': 'data:image/png;base64,eA=='}]}]}),
+                    {'type': 'input_image', 'image_url': 'data:image/png;base64,' + png}]}]}),
             ]
             for path, body in cases:
                 for stream in (False, True):
