@@ -13,7 +13,7 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: 'c3e27cdaa22aeab09bf9fc741c9eb7d9be514ccb'
+  SOURCE_SHA: 'e77308ac82de566474bca517d58df123dc20eda6'
   EXPECTED_MLR_TESTS: '208'
 
 jobs:
@@ -76,13 +76,13 @@ jobs:
           check = runpy.run_path(str(root / "tools" / "check"))
           scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-mlr-", dir=os.environ["RUNNER_TEMP"]))
           modules = [
-              "terminal.serve.test_mlr_lifecycle",
-              "terminal.serve.test_mlr_lifecycle_adapter",
-              "terminal.serve.test_mlr_lifecycle_executor",
-              "terminal.serve.test_mlr_lifecycle_evidence",
-              "terminal.serve.test_mlr_lifecycle_transitions",
-              "terminal.serve.test_mlr_lifecycle_wait",
-              "terminal.serve.test_mlr_lifecycle_http",
+              "serve.test_mlr_lifecycle",
+              "serve.test_mlr_lifecycle_adapter",
+              "serve.test_mlr_lifecycle_executor",
+              "serve.test_mlr_lifecycle_evidence",
+              "serve.test_mlr_lifecycle_transitions",
+              "serve.test_mlr_lifecycle_wait",
+              "serve.test_mlr_lifecycle_http",
           ]
           try:
               ctx = check["Scratch"](str(scratch), True)
@@ -95,7 +95,7 @@ jobs:
                   "sys.exit(0 if result.wasSuccessful() and result.testsRun == expected and not result.skipped and not result.expectedFailures and not result.unexpectedSuccesses else 1)"
               )
               log = scratch / "mlr.log"
-              rc, seconds = check["run_cmd"]([sys.executable, "-c", script, *modules], str(root), ctx.env(), 600, str(log))
+              rc, seconds = check["run_cmd"]([sys.executable, "-c", script, *modules], str(root / "terminal"), ctx.env(), 600, str(log))
               print("MLR EXIT", rc, "seconds", round(seconds, 1), flush=True)
               if log.is_file():
                   for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -246,13 +246,13 @@ jobs:
           check = runpy.run_path(str(root / "tools" / "check"))
           scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-mlr-", dir=os.environ["RUNNER_TEMP"]))
           modules = [
-              "terminal.serve.test_mlr_lifecycle",
-              "terminal.serve.test_mlr_lifecycle_adapter",
-              "terminal.serve.test_mlr_lifecycle_executor",
-              "terminal.serve.test_mlr_lifecycle_evidence",
-              "terminal.serve.test_mlr_lifecycle_transitions",
-              "terminal.serve.test_mlr_lifecycle_wait",
-              "terminal.serve.test_mlr_lifecycle_http",
+              "serve.test_mlr_lifecycle",
+              "serve.test_mlr_lifecycle_adapter",
+              "serve.test_mlr_lifecycle_executor",
+              "serve.test_mlr_lifecycle_evidence",
+              "serve.test_mlr_lifecycle_transitions",
+              "serve.test_mlr_lifecycle_wait",
+              "serve.test_mlr_lifecycle_http",
           ]
           try:
               ctx = check["Scratch"](str(scratch), True)
@@ -265,7 +265,7 @@ jobs:
                   "sys.exit(0 if result.wasSuccessful() and result.testsRun == expected and not result.skipped and not result.expectedFailures and not result.unexpectedSuccesses else 1)"
               )
               log = scratch / "mlr.log"
-              rc, seconds = check["run_cmd"]([sys.executable, "-c", script, *modules], str(root), ctx.env(), 600, str(log))
+              rc, seconds = check["run_cmd"]([sys.executable, "-c", script, *modules], str(root / "terminal"), ctx.env(), 600, str(log))
               print("MLR EXIT", rc, "seconds", round(seconds, 1), flush=True)
               if log.is_file():
                   for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
