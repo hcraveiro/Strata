@@ -694,10 +694,9 @@ class StrictSocketTests(unittest.TestCase):
     def setUp(self):
         from .lifecycle import Limits
         from .lifecycle_evidence import EffectEvidence, OwnershipObservation, ProcessObservation, RecoveryEvidence, ScopeObservation
-        from .lifecycle_transitions import LifecycleTransitions, Transition
+        from .lifecycle_transitions import LifecycleTransitions, Transition, TransitionDriver
         self.transition = Transition
         self.entered, self.release = threading.Event(), threading.Event()
-        self.addCleanup(self.release.set)
         def scope(resource, ready=False):
             return ScopeObservation(resource, resource + "-scope", ProcessObservation.READY if ready else ProcessObservation.TERMINATED,
                                     OwnershipObservation.OWNED if ready else OwnershipObservation.RELEASED, True)
@@ -712,10 +711,12 @@ class StrictSocketTests(unittest.TestCase):
         snap = self.path.snapshot()
         recovery = RecoveryEvidence(snap["incarnation"], seal, snap["engine_generation"], (scope("engine"), scope("vision")))
         self.assertEqual(self.path.reconcile_unloaded(recovery, manual_hold=False).code.value, "ok")
+        self.driver = TransitionDriver(self.path)
+        self.addCleanup(lambda: self.assertTrue(self.driver.close(3)))
+        self.addCleanup(self.release.set)
         self.fixture = self.make_fixture()
         self.addCleanup(self.fixture.close)
-        self.mailbox = Queue(maxsize=1)
-        self.fixture.offer.side_effect = self.mailbox.put_nowait
+        self.fixture.offer.side_effect = self.driver.offer
 
     def make_fixture(self):
         return SocketFixture(self.path, strict=True)
@@ -723,15 +724,6 @@ class StrictSocketTests(unittest.TestCase):
     def test_cold_load_dispatch_in_owned_thread_while_socket_heartbeats(self):
         self.path.transition(self.transition.UNLOCK)
         response = self.fixture.request(stream=True).getresponse()
-        reservation = self.mailbox.get(timeout=2)
-        errors = []
-        def dispatch():
-            try:
-                self.path.dispatch(reservation)
-            except BaseException as error:
-                errors.append(error)
-        driver = threading.Thread(target=dispatch)
-        driver.start()
         try:
             self.assertTrue(self.entered.wait(2))
             self.assertEqual(response.readline(), b": keep-alive\n")
@@ -739,9 +731,9 @@ class StrictSocketTests(unittest.TestCase):
             self.fixture.infer.assert_not_called()
         finally:
             self.release.set()
-            driver.join(3)
-        self.assertFalse(driver.is_alive())
-        self.assertEqual(errors, [])
+        self.assertTrue(self.driver.wait_idle(3))
+        self.assertIsNone(self.driver.snapshot()["failure"])
+        self.assertIsNotNone(self.driver.snapshot()["last"])
         self.assertIn(b"[DONE]", response.read())
         self.assertEqual(self.path.snapshot()["in_flight"], 0)
         self.fixture.infer.assert_called_once()

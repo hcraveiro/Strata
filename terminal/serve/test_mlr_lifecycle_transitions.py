@@ -3,10 +3,11 @@
 from dataclasses import dataclass, replace
 from enum import Enum
 from types import SimpleNamespace
+import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from .lifecycle_transitions import LifecycleTransitions, Transition, _dispatch_reserved
+from .lifecycle_transitions import LifecycleTransitions, Transition, TransitionDriver, _dispatch_reserved
 
 
 class Code(Enum):
@@ -277,6 +278,163 @@ class StrictTransitionTests(unittest.TestCase):
         self.assertEqual(len(final.effects), 1)
         self.assertEqual(self.backend.call_count, 3)
         self.assertIs(self.path.dispatch(final).reports[0].completion.code, self.code.OK)
+        self.assertEqual(self.path.admission.admit_next().admitted.attempt, waiting.attempt)
+
+    def make_driver(self):
+        driver = TransitionDriver(self.path)
+        self.addCleanup(lambda: self.assertTrue(driver.close(3)))
+        return driver
+
+    def test_driver_coalesces_owned_batch_and_dispatches_once(self):
+        self.unlocked()
+        entered, release = threading.Event(), threading.Event()
+        driver = self.make_driver()
+        self.addCleanup(release.set)
+        def backend(effect):
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError("test release")
+            return self.observe(effect)
+        self.backend.side_effect = backend
+        reservation = self.path.transition(Transition.LOAD)
+        driver.offer(reservation)
+        try:
+            self.assertTrue(entered.wait(2))
+            driver.offer(reservation)
+            self.assertEqual(driver.snapshot()["active"], reservation.operation_id)
+            self.assertIsNone(driver.snapshot()["pending"])
+        finally:
+            release.set()
+        self.assertTrue(driver.wait_idle(3))
+        self.assertIsNone(driver.snapshot()["failure"])
+        self.assertIs(driver.snapshot()["last"].reports[-1].completion.code, self.code.OK)
+        self.backend.assert_called_once_with(reservation.effects[0])
+
+    def test_driver_close_timeout_keeps_worker_and_fences_active_operation(self):
+        from .lifecycle import ResourceState
+        self.unlocked()
+        entered, release = threading.Event(), threading.Event()
+        driver = self.make_driver()
+        self.addCleanup(release.set)
+        def backend(effect):
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError("test release")
+            return self.observe(effect)
+        self.backend.side_effect = backend
+        reservation = self.path.transition(Transition.LOAD)
+        driver.offer(reservation)
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertFalse(driver.close(0))
+            self.assertTrue(driver.snapshot()["alive"])
+            self.assertTrue(driver.snapshot()["closed"])
+            self.assertEqual(driver.snapshot()["active"], reservation.operation_id)
+            self.assertIs(self.path.snapshot()["resource"], ResourceState.UNKNOWN)
+            self.assertEqual(self.path.snapshot()["active_invocations"], 1)
+        finally:
+            release.set()
+        self.assertTrue(driver.close(3))
+        self.assertFalse(driver.snapshot()["alive"])
+        self.assertIs(self.path.snapshot()["resource"], ResourceState.UNKNOWN)
+        self.backend.assert_called_once()
+
+    def test_driver_closed_intake_times_out_unissued_reservation(self):
+        self.unlocked()
+        driver = self.make_driver()
+        self.assertTrue(driver.close(2))
+        reservation = self.path.transition(Transition.LOAD)
+        with self.assertRaises(RuntimeError):
+            driver.offer(reservation)
+        self.assertIs(self.path.operation_result(reservation.operation_id).code, self.code.FAILED)
+        self.backend.assert_not_called()
+
+    def test_driver_mailbox_full_times_out_rejected_operation(self):
+        self.unlocked()
+        driver = self.make_driver()
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        dispatch = self.path.dispatch
+        def delayed(result):
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError("test release")
+            return dispatch(result)
+        with patch.object(self.path, "dispatch", side_effect=delayed):
+            first = self.path.transition(Transition.LOAD)
+            driver.offer(first)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertIs(self.path.timeout(first.operation_id).code, self.code.FAILED)
+                second = self.path.transition(Transition.LOAD)
+                driver.offer(second)
+                self.assertEqual(driver.snapshot()["pending"], second.operation_id)
+                self.assertIs(self.path.timeout(second.operation_id).code, self.code.FAILED)
+                third = self.path.transition(Transition.LOAD)
+                with self.assertRaises(RuntimeError):
+                    driver.offer(third)
+                self.assertIs(self.path.operation_result(third.operation_id).code, self.code.FAILED)
+                self.assertEqual(driver.snapshot()["pending"], second.operation_id)
+            finally:
+                release.set()
+            self.assertTrue(driver.wait_idle(3))
+        self.assertIsNone(driver.snapshot()["failure"])
+        self.backend.assert_not_called()
+
+    def test_driver_close_cancels_pending_before_authorization(self):
+        self.unlocked()
+        driver = self.make_driver()
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        dispatch = self.path.dispatch
+        def delayed(result):
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError("test release")
+            return dispatch(result)
+        with patch.object(self.path, "dispatch", side_effect=delayed):
+            first = self.path.transition(Transition.LOAD)
+            driver.offer(first)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertIs(self.path.timeout(first.operation_id).code, self.code.FAILED)
+                second = self.path.transition(Transition.LOAD)
+                driver.offer(second)
+                self.assertFalse(driver.close(0))
+                self.assertIsNone(driver.snapshot()["pending"])
+                self.assertIs(self.path.operation_result(second.operation_id).code, self.code.FAILED)
+            finally:
+                release.set()
+            self.assertTrue(driver.close(3))
+        self.assertFalse(driver.snapshot()["alive"])
+        self.backend.assert_not_called()
+
+    def test_driver_backend_exception_closes_intake_without_replay(self):
+        from .lifecycle import ResourceState
+        self.unlocked()
+        driver = self.make_driver()
+        self.backend.side_effect = RuntimeError("fixture error")
+        reservation = self.path.transition(Transition.LOAD)
+        driver.offer(reservation)
+        self.assertTrue(driver.wait_idle(3))
+        self.assertTrue(driver.close(3))
+        self.assertEqual(driver.snapshot()["failure"], "RuntimeError")
+        self.assertIs(self.path.snapshot()["resource"], ResourceState.UNKNOWN)
+        self.backend.assert_called_once_with(reservation.effects[0])
+
+    def test_driver_consumes_explicit_unload_follow_up(self):
+        self.loaded()
+        live = self.path.admission.submit("live", 1, 30).admitted
+        waiting = self.path.admission.submit("waiting", 1, 30)
+        self.path.admission.complete(live, physical_finished=True, success=True)
+        driver = self.make_driver()
+        unload = self.path.transition(Transition.UNLOAD)
+        driver.offer(unload)
+        self.assertTrue(driver.wait_idle(3))
+        self.assertIsNone(driver.snapshot()["failure"])
+        self.assertEqual(self.backend.call_count, 4)
+        self.assertEqual([c.args[0].kind for c in self.backend.call_args_list],
+                         ["spawn", "teardown", "teardown", "spawn"])
         self.assertEqual(self.path.admission.admit_next().admitted.attempt, waiting.attempt)
 
     def test_partial_teardown_fences_and_stops_before_second_effect(self):
