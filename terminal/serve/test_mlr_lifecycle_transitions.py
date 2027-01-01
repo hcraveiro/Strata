@@ -1993,5 +1993,135 @@ class NativeReusableBoundaryTests(unittest.TestCase):
         self.assertEqual(self.turns, 1)
 
 
+class UnifiedNativeBoundaryTests(unittest.TestCase):
+    # Same ownership harness; use the actual unified wire shape, not the
+    # standalone dialect with extra fields silently ignored.
+    job = NativeReusableBoundaryTests.job
+    popen = NativeReusableBoundaryTests.popen
+    scope = NativeReusableBoundaryTests.scope
+    recovery_evidence = NativeReusableBoundaryTests.recovery_evidence
+    recover = NativeReusableBoundaryTests.recover
+    unlocked = NativeReusableBoundaryTests.unlocked
+    make_path = NativeReusableBoundaryTests.make_path
+    clean_fixture_owners = NativeReusableBoundaryTests.clean_fixture_owners
+    observe = NativeReusableBoundaryTests.observe
+    load = NativeReusableBoundaryTests.load
+    assert_unknown = NativeReusableBoundaryTests.assert_unknown
+    admit = NativeReusableBoundaryTests.admit
+    emit = NativeReusableBoundaryTests.emit
+    assert_uncertain_request = NativeReusableBoundaryTests.assert_uncertain_request
+    run_request = NativeReusableBoundaryTests.run_request
+    serve = NativeReusableBoundaryTests.serve
+
+    def setUp(self):
+        NativeEffectBindingTests.setUp(self)
+        self.start_lines = ("INFO engine=0.1.96 context=4096\n",
+                            "READY 4096 stop hold holdb mlr_fence_v1 mlr_unified_v1\n")
+        self.make_path()
+        self.load()
+        self.owner = self.backend._scopes["engine"].owner
+        self.root = self.owner.proc
+        self.original_write = self.root.stdin.write.side_effect
+        self.nonces = []
+        self.turns = 0
+
+    @staticmethod
+    def done(*, generated=1, prompt=3, reuse=0, read=3, finish="stop", extra=""):
+        return (f"DONE {generated} {prompt} 1.0 2.0 {finish} 0 0 {reuse} "
+                f"0 0 2 3 4.5 {read} 6{extra} chunk=0 experts_streamed=0\n")
+
+    def test_unified_two_turns_with_actual_extended_done(self):
+        self.serve([
+            ("RESUME 0\n", "PP 2 3 1 2000\n", "REUSED 0\n",
+             "INFO pcie_frac=0.30\n", "T 7\n", self.done()),
+            ("RESUME 3\n", "PP 4 5 1 1000\n", "REUSED 3\n", "T 8\n",
+             self.done(prompt=5, reuse=3, read=2, extra=" 1 2 0 0 1")),
+        ])
+        first = self.run_request(self.admit("first"))
+        second = self.run_request(self.admit("second"), ids=(1, 2, 3, 7, 9))
+        for result in (first, second):
+            self.assertIs(result.report.code, self.code.OK)
+            self.assertIsNone(result.error)
+            self.assertIsNotNone(result.done.boundary_nonce)
+        self.assertEqual(second.done.reused, 3)
+        self.assertEqual(second.tokens, (8,))
+        self.assertEqual(self.owner.resource.last["prompt_read"], 2)
+        self.assertEqual(self.owner.resource.last["offloaded"], 6)
+        self.assertEqual(self.owner.resource.last["file_mb"], 4.5)
+        self.assertEqual(self.owner.resource.info["pcie_frac"], "0.30")
+        self.assertIs(self.owner.proc, self.root)
+        self.assertIsNone(self.root.poll())
+        self.spawn.assert_called_once()
+
+    def test_unified_first_turn_can_restore_persisted_prefix(self):
+        self.serve([("RESUME 1\n", "REUSED 1\n", "T 7\n",
+                     self.done(reuse=1, read=2))])
+        result = self.run_request(self.admit())
+        self.assertIs(result.report.code, self.code.OK)
+        self.assertEqual(result.done.reused, 1)
+        self.assertIsNotNone(result.done.boundary_nonce)
+
+    def test_unified_refuses_standalone_done_shape(self):
+        self.serve([("RESUME 0\n", "REUSED 0\n", "T 7\n",
+                     "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n")])
+        self.assert_uncertain_request(self.run_request(self.admit()))
+
+    def test_unified_requires_resume_before_reused(self):
+        self.serve([("REUSED 0\n", "T 7\n", self.done())])
+        self.assert_uncertain_request(self.run_request(self.admit()))
+
+    def test_unified_rejects_duplicate_zero_resume(self):
+        self.serve([("RESUME 0\n", "RESUME 0\n", "REUSED 0\n", "T 7\n", self.done())])
+        self.assert_uncertain_request(self.run_request(self.admit()))
+
+    def test_unified_requires_reused_before_tokens(self):
+        self.serve([("RESUME 0\n", "T 7\n", self.done())])
+        self.assert_uncertain_request(self.run_request(self.admit()))
+
+    def test_unified_reused_must_match_resume(self):
+        self.serve([("RESUME 1\n", "REUSED 0\n", "T 7\n", self.done(reuse=1, read=2))])
+        self.assert_uncertain_request(self.run_request(self.admit()))
+
+    def test_unified_done_read_count_must_match_fresh_prompt(self):
+        self.serve([("RESUME 1\n", "REUSED 1\n", "T 7\n", self.done(reuse=1, read=3))])
+        self.assert_uncertain_request(self.run_request(self.admit()))
+
+    def test_unified_done_requires_exact_named_fields(self):
+        self.serve([("RESUME 0\n", "REUSED 0\n", "T 7\n",
+                     self.done().replace("experts_streamed=0", "chunk=0"))])
+        self.assert_uncertain_request(self.run_request(self.admit()))
+
+    def test_unified_without_both_capabilities_refuses_local_nonstart(self):
+        self.owner.resource._mlr_fence_v1 = False
+        result = self.run_request(self.admit())
+        self.assertIs(result.report.code, self.code.OK)
+        self.assertIsNone(result.done)
+        self.root.stdin.write.assert_not_called()
+
+    def test_unified_cancel_partial_prompt_still_requires_fence(self):
+        ticket = self.admit()
+        def stop():
+            self.emit("REUSED 0\n", self.done(generated=0, read=1, finish="cancel"))
+        self.serve([("RESUME 0\n", "PP 1 3 1 1000\n")], stop=stop)
+        normal_write = self.root.stdin.write.side_effect
+        def write(line):
+            result = normal_write(line)
+            if line.startswith("GEN "):
+                self.assertIs(self.path.admission.cancel(ticket.attempt).code, self.code.PENDING)
+            return result
+        self.root.stdin.write.side_effect = write
+        result = self.run_request(ticket)
+        self.assertIs(result.report.code, self.code.OK)
+        self.assertEqual(result.done.finish, "cancel")
+        self.assertTrue(result.done.stop_flushed)
+        self.assertIsNotNone(result.done.boundary_nonce)
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+
+    def test_unified_rejects_unknown_info_instead_of_changing_dialect(self):
+        self.serve([("RESUME 0\n", "REUSED 0\n", "INFO engine=other\n", "T 7\n", self.done())])
+        self.assert_uncertain_request(self.run_request(self.admit()))
+        self.assertEqual(self.owner.resource.info["engine"], "0.1.96")
+
+
 if __name__ == "__main__":
     unittest.main()

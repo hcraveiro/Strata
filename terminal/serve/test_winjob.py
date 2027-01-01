@@ -228,7 +228,10 @@ class TestWinJob(unittest.TestCase):
     def test_native_reusable_boundary_preserves_resident_pipe(self):
         self._exercise_native_request_pipe(reusable=True)
 
-    def _exercise_native_request_pipe(self, *, reusable):
+    def test_unified_native_boundary_preserves_resident_pipe(self):
+        self._exercise_native_request_pipe(reusable=True, unified=True)
+
+    def _exercise_native_request_pipe(self, *, reusable, unified=False):
         from serve import lifeline, server
         from serve.lifecycle import Limits, ResultCode, ResourceState
         from serve.lifecycle_evidence import (OwnershipObservation, ProcessObservation,
@@ -259,6 +262,23 @@ class TestWinJob(unittest.TestCase):
                 "    if i: print('RESUME 3', flush=True)\n"
                 "    print('T ' + str(7+i), flush=True)\n"
                 "    print(f'DONE 1 {3+2*i} 1.0 2.0 stop 0 0 {3*i} 0 0', flush=True)\n"
+                "    fence = sys.stdin.readline().split()\n"
+                "    if len(fence) != 2 or fence[0] != 'MLR_FENCE': sys.exit(4)\n"
+                "    print('MLR_FENCED ' + fence[1], flush=True)\n"
+                "sys.exit(0 if sys.stdin.readline() == 'QUIT\\n' else 3)\n"
+            )
+
+        if unified:
+            script = (
+                "import sys\n"
+                "print('INFO engine=0.1.96 context=4096', flush=True)\n"
+                "print('READY 4096 stop hold holdb mlr_fence_v1 mlr_unified_v1', flush=True)\n"
+                "for i, command in enumerate(('GEN 8 1,2,3', 'GEN 8 1,2,3,7,9')):\n"
+                "    if sys.stdin.readline().rstrip('\\n') != command: sys.exit(2)\n"
+                "    print(f'RESUME {3*i}', flush=True)\n"
+                "    print(f'REUSED {3*i}', flush=True)\n"
+                "    print('T ' + str(7+i), flush=True)\n"
+                "    print(f'DONE 1 {3+2*i} 1.0 2.0 stop 0 0 {3*i} 0 0 2 3 4.5 {3-i} 6 chunk=0 experts_streamed=0', flush=True)\n"
                 "    fence = sys.stdin.readline().split()\n"
                 "    if len(fence) != 2 or fence[0] != 'MLR_FENCE': sys.exit(4)\n"
                 "    print('MLR_FENCED ' + fence[1], flush=True)\n"

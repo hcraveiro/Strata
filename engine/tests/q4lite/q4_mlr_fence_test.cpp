@@ -26,6 +26,15 @@ int main() {
     if (!handle_mlr_fence("MLR_FENCE " + second, stop, emit) || stop.load()
             || frames.back() != "MLR_FENCED " + second || frames.size() != 6)
         return 4;
+    // The unified loop owns a separate prompt cancellation flag.
+    std::atomic<bool> prompt_stop{true};
+    stop.store(true);
+    if (!handle_mlr_fence("MLR_FENCE invalid", stop, emit, &prompt_stop)
+            || !stop.load() || !prompt_stop.load() || frames.back() != "ERR mlr fence nonce")
+        return 5;
+    if (!handle_mlr_fence("MLR_FENCE " + nonce, stop, emit, &prompt_stop)
+            || stop.load() || prompt_stop.load() || frames.back() != "MLR_FENCED " + nonce)
+        return 6;
     std::cout << "Q4-Lite MLR fence contract: PASS\n";
     return 0;
 }

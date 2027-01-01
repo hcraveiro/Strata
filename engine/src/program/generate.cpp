@@ -1,4 +1,5 @@
 #include "../prefill/terminal.hpp"
+#include "../q4lite/q4_mlr_fence.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/logit_bias.hpp"
@@ -22047,7 +22048,15 @@ int main(int argc, char** argv) {
             if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
                 std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
         }
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        // Only the audited Windows Q4-Lite single-device serial dialect.
+        // Legacy clients ignore capability tokens and never send a fence.
+#if defined(_WIN32) && defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP)
+        const bool mlr_unified_v1 = o.batch == 0 && !multi_gpu && stages.empty() && o.peer_device < 0;
+#else
+        const bool mlr_unified_v1 = false;
+#endif
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,
+                    mlr_unified_v1 ? " mlr_fence_v1 mlr_unified_v1" : "");
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -26869,6 +26878,25 @@ int main(int argc, char** argv) {
             if (!adapt_tick(true)) {
                 std::printf("ERR an adaptive refill failed\n");
                 return 1;
+            }
+            // A fence is a command-loop boundary, not a GPU/resource release.
+            // At this point the previous iteration and adaptive drain returned.
+            // An exclusive MLR client sends no next GEN until the matching ACK.
+            if (line == "MLR_FENCE" || line.rfind("MLR_FENCE ", 0) == 0) {
+                std::string reply;
+                {
+                    std::lock_guard<std::mutex> lk(in_mu);
+                    if (!mlr_unified_v1 || batch_on() || (piped && pipe_inflight()) || !in_lines.empty()) {
+                        reply = "ERR mlr fence unavailable or queued command";
+                    } else {
+                        strata::q4lite::serve_detail::handle_mlr_fence(
+                            line, stop_req, [&](const std::string& response) { reply = response; },
+                            &g_prompt_stop_req);
+                    }
+                }
+                std::printf("%s\n", reply.c_str());
+                std::fflush(stdout);
+                continue;
             }
             admit_slot = -1;
             bool bgen_rewritten = false, bgen_img = false;

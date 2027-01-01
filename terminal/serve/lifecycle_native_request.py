@@ -1,4 +1,4 @@
-"""Exact, explicitly invoked native Q4-Lite single-turn dispatch.
+"""Exact, explicitly invoked serial Q4-Lite native dispatch.
 
 The existing native owner supplies the real resident process, captured pipes,
 and pump. No new process or legacy generate path is used. The reviewed wire
@@ -49,6 +49,19 @@ class NativeRequestOutcome:
     error: str | None
 
 
+def _dialect(engine):
+    """Select a trusted advertised wire dialect, never infer from a model name."""
+    unified = getattr(engine, "_mlr_unified_v1", False) is True
+    standalone = engine.info.get("engine") == "strata-q4-lite-serve-0"
+    if unified:
+        version = engine.info.get("engine")
+        if (standalone or getattr(engine, "_mlr_fence_v1", False) is not True
+                or type(version) is not str or not version):
+            return None
+        return "unified"
+    return "standalone" if standalone else None
+
+
 class _OwnedRequest:
     """One bounded exchange under the backend and native owner locks."""
 
@@ -65,6 +78,9 @@ class _OwnedRequest:
         self.reader = self.owner._reader
         self.tokens = []
         self.resume = 0
+        self.resume_seen = False
+        self.reused_seen = False
+        self.unified = _dialect(self.engine) == "unified"
         self.saw_progress = False
         self.fence_capable = getattr(self.engine, "_mlr_fence_v1", False) is True
         self.previous_boundary = scope.reusable_boundary
@@ -160,18 +176,36 @@ class _OwnedRequest:
 
     def _telemetry(self, fields):
         kind = fields[0]
+        if kind == "INFO" and self.unified:
+            # The unified serial loop reports online PCIe share calibration.
+            if len(fields) != 2 or not fields[1].startswith("pcie_frac="):
+                raise NativeRequestUncertain("unsupported unified INFO")
+            value = self._number(fields[1].split("=", 1)[1])
+            if value > 1:
+                raise NativeRequestUncertain("invalid unified PCIe share")
+            self.engine._update_info(" ".join(fields))
+            return
         if kind != "RESUME":
             self.saw_progress = True
         if kind == "RESUME":
-            if (not self.fence_capable or self.previous_boundary is None
-                    or self.resume or self.saw_progress or self.tokens or len(fields) != 2):
+            if (not self.fence_capable or self.resume_seen or self.saw_progress
+                    or self.tokens or len(fields) != 2
+                    or (not self.unified and self.previous_boundary is None)):
                 raise NativeRequestUncertain("unexpected native RESUME")
             self.resume = self._uint(fields[1])
-            if not 0 < self.resume < len(self.ids):
+            self.resume_seen = True
+            # Unified may restore a persistent checkpoint on its first turn.
+            if not (0 if self.unified else 1) <= self.resume < len(self.ids):
                 raise NativeRequestUncertain("invalid native RESUME")
+        elif kind == "REUSED" and self.unified:
+            if (not self.resume_seen or self.reused_seen or self.tokens or len(fields) != 2
+                    or self._uint(fields[1]) != self.resume):
+                raise NativeRequestUncertain("inconsistent unified REUSED")
+            self.reused_seen = True
         elif kind == "PP":
             # Q4-Lite emits PP done total ms tok/s.
-            if (len(fields) != 5 or self._uint(fields[2]) != len(self.ids)
+            if ((self.unified and (not self.resume_seen or self.reused_seen))
+                    or len(fields) != 5 or self._uint(fields[2]) != len(self.ids)
                     or not self.resume <= self._uint(fields[1]) <= len(self.ids)):
                 raise NativeRequestUncertain("invalid native progress")
             self._number(fields[3])
@@ -202,14 +236,32 @@ class _OwnedRequest:
             raise NativeRequestUncertain("unsupported native protocol line")
 
     def _done(self, line, fields):
-        # Actual Q4-Lite single-turn positional format has eleven fields.
-        if len(fields) != 11:
+        # Standalone has 11 fields. Unified has 16 positional fields,
+        # optionally 5 lookup-chain counters, then exactly two named fields.
+        if (len(fields) not in (18, 23) if self.unified else len(fields) != 11):
             raise NativeRequestUncertain("invalid native DONE shape")
         generated, prompt = self._uint(fields[1]), self._uint(fields[2])
         self._number(fields[3])
         self._number(fields[4])
         finish = fields[5]
-        accepted, offered, reused, hits, lookups = map(self._uint, fields[6:])
+        accepted, offered, reused, hits, lookups = map(self._uint, fields[6:11])
+        if self.unified:
+            self._uint(fields[11])
+            self._uint(fields[12])
+            self._number(fields[13])
+            read = self._uint(fields[14])
+            self._uint(fields[15])
+            if (not self.resume_seen or not self.reused_seen or read > prompt - reused
+                    or (finish != "cancel" and read != prompt - reused)):
+                raise NativeRequestUncertain("inconsistent unified prompt accounting")
+            if len(fields) == 23:
+                chain_ok, chain_offered, suffix_ok, suffix_offered, windows = map(self._uint, fields[16:21])
+                if chain_ok > chain_offered or suffix_ok > suffix_offered:
+                    raise NativeRequestUncertain("invalid unified lookup accounting")
+            for word, key in zip(fields[-2:], ("chunk", "experts_streamed")):
+                if not word.startswith(key + "="):
+                    raise NativeRequestUncertain("invalid unified DONE telemetry")
+                self._uint(word.split("=", 1)[1])
         if (generated != len(self.tokens) or prompt != len(self.ids)
                 or finish not in ("stop", "length", "cancel")
                 or (finish == "length" and generated != self.max_new)
@@ -271,7 +323,8 @@ class _OwnedRequest:
             if not fields:
                 raise NativeRequestUncertain("empty native line")
             if fields[0] == "T":
-                if len(fields) != 2 or len(self.tokens) >= self.max_new:
+                if ((self.unified and not self.reused_seen)
+                        or len(fields) != 2 or len(self.tokens) >= self.max_new):
                     raise NativeRequestUncertain("invalid native token line")
                 token = self._uint(fields[1])
                 if token > 2**31 - 1:
@@ -333,7 +386,7 @@ def _run_owned_request(backend, coordinator, admitted, *, ids, max_new, timeout)
                     error = "cancelled before GEN"
                 elif ((scope.inference_used and
                        (scope.reusable_boundary is None or getattr(engine, "_mlr_fence_v1", False) is not True))
-                      or engine.info.get("engine") != "strata-q4-lite-serve-0"
+                      or _dialect(engine) is None
                       or not engine.can_stop or engine.batch or engine.dsv41_multi
                       or len(ids) + max_new >= engine.max_context):
                     # The exact claim is ours and no GEN was sent for it.
