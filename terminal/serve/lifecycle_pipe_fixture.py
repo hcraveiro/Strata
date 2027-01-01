@@ -123,6 +123,9 @@ class OwnedPipeExchange(ScriptedProtocolExchange):
         self._child = child
         self._pid = child.pid
         self._stdin, self._stdout = child.stdin, child.stdout
+        # Popen is not preemptible. Recheck before any worker can write GEN;
+        # an expired request may reap the fresh child, but must not start it.
+        self._remaining()
         self._reader = threading.Thread(target=self._pump, args=(self._stdout,),
                                         name="mlr-fixture-pipe-reader", daemon=False)
         self._reader.start()
@@ -155,6 +158,7 @@ class OwnedPipeExchange(ScriptedProtocolExchange):
 
         def write(pipe, data):
             try:
+                self._remaining()
                 view = memoryview(data)
                 while view:
                     n = pipe.write(view)

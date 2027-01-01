@@ -774,6 +774,30 @@ class OwnedPipeFixtureTests(unittest.TestCase):
         self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n",))
         self.assert_reaped(exchange, forced=True)
 
+    def test_deadline_during_spawn_never_writes_gen(self):
+        import subprocess
+        from .lifecycle_pipe_fixture import OwnedPipeExchange
+        self.loaded()
+        admitted = self.path.admission.submit("spawn-deadline", 1, 30).admitted
+        exchange = OwnedPipeExchange(self.path, admitted, ids=(1, 2, 3), max_new=8,
+                                     gen_lines=("T 7", "DONE 1 3 1.0 2.0 stop"))
+        self.addCleanup(exchange.close)
+        real_popen = subprocess.Popen
+        def expire_during_spawn(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            self.now = 30.0
+            return child
+        with patch("serve.lifecycle_pipe_fixture.subprocess.Popen", side_effect=expire_during_spawn):
+            outcome = exchange.run(30, timeout=5.0)
+        self.assert_uncertain(outcome)
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n",))
+        info = exchange.snapshot()
+        self.assertTrue(info["forced"])
+        self.assertTrue(info["reaped"])
+        self.assertTrue(info["cleaned"])
+        self.assertIsNone(exchange._reader)
+        self.assertIsNone(exchange._writer)
+
     def test_claim_refusal_does_not_spawn_fixture_child(self):
         from .lifecycle_protocol import ProtocolUncertain
         exchange = self.exchange(("DONE 0 3 1.0 2.0 stop",))
