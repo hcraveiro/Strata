@@ -273,7 +273,7 @@ def _own_group(then=None):
     return run
 
 
-def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
+def popen(args, role: str = "engine", *, owned_job=None, owned_deadline=None, **kw) -> subprocess.Popen:
     """``subprocess.Popen(args, **kw)`` for a process that must not outlive us.
 
     An engine or image encoder is also taken out of the terminal's reach (its own process group on POSIX, a new
@@ -281,15 +281,28 @@ def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
     the engine the clean way (STOP, QUIT, wait) instead of the engine dying under a request that could have been
     finished or cancelled. What ties the engine's life to ours is the guarantee below, not the shared terminal.
 
+    An explicit OwnedJob and absolute monotonic owned_deadline select
+    strict per-role Windows containment. The caller retains the scope
+    through cleanup; legacy starts use the existing
+    platform lifeline unchanged. There is no strict POSIX fallback here.
+
     It also leaves a record (strata_control/procs.py) so that, if everything here dies anyway, the next start can
     find this process by PID, start time and command line and end it."""
     how = mechanism()
+    if (owned_job is None) != (owned_deadline is None):
+        raise ValueError("private Windows job and deadline must be supplied together")
+    if owned_job is not None and (type(owned_job) is not winjob.OwnedJob
+                                  or role not in ISOLATED_ROLES
+                                  or owned_job.role != role or how != "job"):
+        raise ValueError("private Windows job must match the isolated role")
     isolate = role in ISOLATED_ROLES
     if isolate and os.name == "nt":
         kw["creationflags"] = kw.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
     if isolate and os.name != "nt" and "start_new_session" not in kw:
         kw["preexec_fn"] = _own_group(kw.pop("preexec_fn", None))
-    if how == "pdeathsig":
+    if owned_job is not None:
+        child = owned_job.start(args, deadline=owned_deadline, **kw)
+    elif how == "pdeathsig":
         parent, then = os.getpid(), kw.pop("preexec_fn", None)
         kw["preexec_fn"] = _die_with_parent(parent, then)
         child = _the_anchor().call(lambda: subprocess.Popen(args, **kw))

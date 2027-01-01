@@ -9,14 +9,19 @@ power throttling, see `no_throttle` (#691). Elsewhere, and if the job cannot be 
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+import math
 import os
 import subprocess
 import threading
+import time
+import uuid
 
 _REAL_POPEN = subprocess.Popen   # the class itself, before any test replaces the name
 
 _job = None
 _lock = threading.Lock()
+_WINDOWS = os.name == "nt"
 
 if os.name == "nt":
     import ctypes
@@ -49,6 +54,41 @@ if os.name == "nt":
     _k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
     _k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     _k32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+
+    class _BasicAccounting(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_longlong) for name in
+                    ("TotalUserTime", "TotalKernelTime", "ThisPeriodTotalUserTime", "ThisPeriodTotalKernelTime")] + [
+                    (name, wintypes.DWORD) for name in
+                    ("TotalPageFaultCount", "TotalProcesses", "ActiveProcesses", "TotalTerminatedProcesses")]
+
+    _k32.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                               wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+    _k32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
+
+    def _active_processes(job):
+        info = _BasicAccounting()
+        if not _k32.QueryInformationJobObject(job, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return int(info.ActiveProcesses)
+
+    def _assign_owned(job, proc):
+        handle = int(proc._handle)
+        no_throttle(handle)
+        if not _k32.AssignProcessToJobObject(job, handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        member = wintypes.BOOL()
+        if not _k32.IsProcessInJob(handle, job, ctypes.byref(member)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not member.value:
+            raise OSError("process membership in private job was not confirmed")
+
+    def _terminate_owned(job):
+        if not _k32.TerminateJobObject(job, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _close_owned(job):
+        if not _k32.CloseHandle(job):
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def _make_job():
         job = _k32.CreateJobObjectW(None, None)     # no security attributes: the handle is not inherited
@@ -192,3 +232,157 @@ def contain(proc) -> bool:
         return bool(_k32.AssignProcessToJobObject(_job, int(proc._handle)))
     except (AttributeError, OSError, ValueError):
         return False
+
+
+@dataclass(frozen=True)
+class JobStatus:
+    """Process-scope observations only, never GPU or resource-release evidence."""
+
+    scope_id: str
+    role: str
+    root_pid: int | None
+    root_exit_code: int | None
+    assigned: bool
+    resumed: bool
+    active_processes: int | None
+    closed: bool
+
+
+class OwnedJob:
+    """Strict, one-use Windows job for one engine or vision process tree.
+
+    Reuses the existing kill-on-close job and suspended-start machinery,
+    but never joins or terminates the server's shared job. Assignment and
+    membership must succeed before resume. The caller must retain this
+    object even if start or cleanup raises. A failed cleanup is retryable;
+    a start is not. No PID supplied by a caller is ever opened or killed.
+
+    Job accounting proves only membership/termination in this process
+    scope. GPU release and coordinator effect evidence require separate
+    verification. No POSIX process-group/PDEATHSIG fallback is certified
+    as complete descendant containment by this class.
+    """
+
+    def __init__(self, role):
+        if role not in ("engine", "vision"):
+            raise ValueError("private job requires engine or vision role")
+        if not _WINDOWS:
+            raise NotImplementedError("strict private job containment is Windows-only")
+        self.role = role
+        self.scope_id = uuid.uuid4().hex
+        self._lock = threading.RLock()
+        self._job = _make_job()
+        if not self._job:
+            raise OSError("cannot create private kill-on-close job")
+        self._root = None
+        self._used = self._assigned = self._resumed = False
+
+    def _require_open(self):
+        if self._job is None:
+            raise RuntimeError("private job is closed")
+
+    def snapshot(self):
+        with self._lock:
+            root = self._root
+            return JobStatus(self.scope_id, self.role, root.pid if root is not None else None,
+                             root.poll() if root is not None else None,
+                             self._assigned, self._resumed,
+                             _active_processes(self._job) if self._job is not None else None,
+                             self._job is None)
+
+    def start(self, args, *, deadline, **kw):
+        """Start suspended and retain the exact child on all failures.
+
+        The caller supplies its absolute monotonic start deadline. Popen,
+        assignment and resume are not preemptible OS calls. A late return
+        never establishes success and cleanup has its own finite allowance.
+        """
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            raise ValueError("invalid private job deadline")
+
+        def check_deadline():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("private job start deadline")
+
+        with self._lock:
+            self._require_open()
+            if self._used:
+                raise RuntimeError("private job is one-use")
+            flags = kw.get("creationflags", 0)
+            if (kw.get("shell") or kw.get("executable") is not None
+                    or kw.get("startupinfo") is not None or not kw.get("close_fds", True)
+                    or flags & 0x01000000):  # CREATE_BREAKAWAY_FROM_JOB
+                raise ValueError("unsafe private job spawn options")
+            kw["creationflags"] = flags | CREATE_SUSPENDED
+            kw["close_fds"] = True
+            self._used = True
+            if _active_processes(self._job) != 0:
+                raise RuntimeError("private job not empty before start")
+            check_deadline()
+            self._root = subprocess.Popen(args, **kw)
+            try:
+                check_deadline()
+                _assign_owned(self._job, self._root)
+                self._assigned = True
+                check_deadline()
+                if not _resume(self._root.pid):
+                    raise OSError("cannot resume contained root")
+                self._resumed = True
+                check_deadline()
+                return self._root
+            except BaseException:
+                # The root might still be suspended and outside our job
+                # (assignment failed), or inside it (membership/resume
+                # failed). Clean both using only our captured handles.
+                self._terminate_and_wait_locked(10.0)
+                raise
+
+    def _terminate_and_wait_locked(self, timeout):
+        self._require_open()
+        end = time.monotonic() + timeout
+        root = self._root
+        # Query failure must not be interpreted as an empty scope. A
+        # termination attempt targets only the private job, not the shared
+        # job or an arbitrary PID. On failure retain the handle for retry.
+        if root is not None and not self._assigned and root.poll() is None:
+            # Assignment may have failed before the root joined the job.
+            # Do not let a failed job query strand that suspended root.
+            try:
+                root.kill()
+            except OSError:
+                if root.poll() is None:
+                    raise
+            root.wait(timeout=max(0.0, end - time.monotonic()))
+        if _active_processes(self._job):
+            _terminate_owned(self._job)
+        if root is not None:
+            root.wait(timeout=max(0.0, end - time.monotonic()))
+        while _active_processes(self._job):
+            left = end - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("private job still contains active processes")
+            time.sleep(min(0.05, left))
+
+    def terminate_and_wait(self, timeout=10.0):
+        """Terminate only this scope and wait for root and job accounting.
+
+        The finite timeout bounds waiting, not the duration of OS calls.
+        Does not close the handle or certify GPU release.
+        """
+        if (type(timeout) not in (int, float) or not math.isfinite(timeout)
+                or not 0 < timeout <= 60):
+            raise ValueError("invalid private job timeout")
+        with self._lock:
+            self._terminate_and_wait_locked(timeout)
+            return self.snapshot()
+
+    def close(self):
+        """Close only after the root is reaped and the private job is empty."""
+        with self._lock:
+            if self._job is None:
+                return
+            if ((self._root is not None and self._root.poll() is None)
+                    or _active_processes(self._job) != 0):
+                raise RuntimeError("cannot close a nonempty private job")
+            _close_owned(self._job)
+            self._job = None

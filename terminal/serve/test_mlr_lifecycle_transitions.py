@@ -812,5 +812,186 @@ class OwnedPipeFixtureTests(unittest.TestCase):
         self.assertEqual(self.path.snapshot()["in_flight"], 1)
 
 
+class PrivateJobOwnershipTests(unittest.TestCase):
+    """Portable contract tests; the real Windows job is tested in test_winjob."""
+
+    def setUp(self):
+        from . import winjob
+        from unittest.mock import patch
+        import time
+        self.winjob = winjob
+        self.deadline = time.monotonic() + 60
+        self.active = 0
+        self.events = []
+        self.root = SimpleNamespace(pid=123, poll=Mock(return_value=None), kill=Mock())
+        def wait(timeout=None):
+            self.root.poll.return_value = -1
+            return -1
+        self.root.wait = Mock(side_effect=wait)
+
+        def spawn(*args, **kw):
+            self.events.append("spawn")
+            self.assertTrue(kw["creationflags"] & winjob.CREATE_SUSPENDED)
+            self.assertTrue(kw["close_fds"])
+            return self.root
+
+        def assign(job, root):
+            self.assertEqual(job, 777)
+            self.assertIs(root, self.root)
+            self.events.append("assign")
+            self.active = 1
+
+        def resume(pid):
+            self.assertEqual(pid, self.root.pid)
+            self.events.append("resume")
+            return True
+
+        def terminate(job):
+            self.assertEqual(job, 777)
+            self.active = 0
+
+        self.spawn = Mock(side_effect=spawn)
+        self.make = Mock(return_value=777)
+        self.count = Mock(side_effect=lambda job: self.active)
+        self.assign = Mock(side_effect=assign)
+        self.resume = Mock(side_effect=resume)
+        self.terminate = Mock(side_effect=terminate)
+        self.close_handle = Mock()
+        mocks = patch.multiple(winjob, create=True, _WINDOWS=True, _make_job=self.make,
+                               _active_processes=self.count, _assign_owned=self.assign,
+                               _resume=self.resume, _terminate_owned=self.terminate,
+                               _close_owned=self.close_handle)
+        mocks.start()
+        self.addCleanup(mocks.stop)
+        proc = patch.object(winjob.subprocess, "Popen", self.spawn)
+        proc.start()
+        self.addCleanup(proc.stop)
+
+    def test_strict_scope_assigns_before_resume_and_is_one_use(self):
+        scope = self.winjob.OwnedJob("engine")
+        self.assertIs(scope.start(["fixture"], deadline=self.deadline), self.root)
+        self.assertEqual(self.events, ["spawn", "assign", "resume"])
+        info = scope.snapshot()
+        self.assertTrue(info.assigned and info.resumed)
+        self.assertEqual(info.active_processes, 1)
+        self.assertEqual(info.root_pid, self.root.pid)
+        with self.assertRaisesRegex(RuntimeError, "one-use"):
+            scope.start(["fixture"], deadline=self.deadline)
+        with self.assertRaisesRegex(RuntimeError, "nonempty"):
+            scope.close()
+        self.close_handle.assert_not_called()
+        info = scope.terminate_and_wait()
+        self.assertEqual(info.active_processes, 0)
+        self.assertEqual(info.root_exit_code, -1)
+        self.terminate.assert_called_once_with(777)
+        self.root.kill.assert_not_called()
+        scope.close()
+        scope.close()
+        self.close_handle.assert_called_once_with(777)
+        self.assertTrue(scope.snapshot().closed)
+        self.assertIsNone(scope.snapshot().active_processes)
+        self.spawn.assert_called_once()
+
+    def test_assignment_failure_never_resumes_suspended_root(self):
+        scope = self.winjob.OwnedJob("vision")
+        self.assign.side_effect = OSError("assignment refused")
+        with self.assertRaisesRegex(OSError, "assignment refused"):
+            scope.start(["fixture"], deadline=self.deadline)
+        self.resume.assert_not_called()
+        self.root.kill.assert_called_once()
+        info = scope.snapshot()
+        self.assertFalse(info.assigned or info.resumed)
+        self.assertEqual(info.root_exit_code, -1)
+        self.assertEqual(info.active_processes, 0)
+        scope.close()
+
+    def test_expired_spawn_never_assigns_or_resumes_root(self):
+        scope = self.winjob.OwnedJob("engine")
+        now = [0.0]
+        spawn = self.spawn.side_effect
+        def delayed(*args, **kw):
+            root = spawn(*args, **kw)
+            now[0] = 2.0
+            return root
+        self.spawn.side_effect = delayed
+        with patch.object(self.winjob.time, "monotonic", side_effect=lambda: now[0]):
+            with self.assertRaisesRegex(TimeoutError, "start deadline"):
+                scope.start(["fixture"], deadline=1.0)
+        self.assign.assert_not_called()
+        self.resume.assert_not_called()
+        self.root.kill.assert_called_once()
+        self.assertEqual(scope.snapshot().active_processes, 0)
+        scope.close()
+
+    def test_resume_failure_terminates_only_private_job(self):
+        scope = self.winjob.OwnedJob("engine")
+        self.resume.side_effect = None
+        self.resume.return_value = False
+        with self.assertRaisesRegex(OSError, "cannot resume"):
+            scope.start(["fixture"], deadline=self.deadline)
+        self.terminate.assert_called_once_with(777)
+        self.root.kill.assert_not_called()
+        self.assertTrue(scope.snapshot().assigned)
+        self.assertFalse(scope.snapshot().resumed)
+        scope.close()
+
+    def test_root_exit_is_not_empty_descendant_scope(self):
+        scope = self.winjob.OwnedJob("engine")
+        scope.start(["fixture"], deadline=self.deadline)
+        self.root.poll.return_value = 0
+        self.assertEqual(scope.snapshot().active_processes, 1)
+        with self.assertRaisesRegex(RuntimeError, "nonempty"):
+            scope.close()
+        self.close_handle.assert_not_called()
+        scope.terminate_and_wait()
+        self.terminate.assert_called_once_with(777)
+        scope.close()
+
+    def test_query_failure_is_not_empty_scope_and_close_is_retryable(self):
+        scope = self.winjob.OwnedJob("engine")
+        scope.start(["fixture"], deadline=self.deadline)
+        self.root.poll.return_value = 0
+        self.count.side_effect = OSError("query failed")
+        with self.assertRaisesRegex(OSError, "query failed"):
+            scope.snapshot()
+        with self.assertRaisesRegex(OSError, "query failed"):
+            scope.close()
+        self.close_handle.assert_not_called()
+        self.count.side_effect = lambda job: self.active
+        scope.terminate_and_wait()
+        scope.close()
+
+    def test_lifeline_rejects_mismatched_scope_before_spawn(self):
+        from . import lifeline
+        scope = self.winjob.OwnedJob("vision")
+        with patch.object(lifeline, "mechanism", return_value="job"):
+            with self.assertRaisesRegex(ValueError, "match"):
+                lifeline.popen(["fixture"], role="engine", owned_job=scope,
+                               owned_deadline=self.deadline)
+        self.spawn.assert_not_called()
+        scope.close()
+
+    def test_membership_confirmation_failure_never_resumes_root(self):
+        scope = self.winjob.OwnedJob("engine")
+        assign = self.assign.side_effect
+        def unconfirmed(job, root):
+            assign(job, root)
+            raise OSError("membership query failed")
+        self.assign.side_effect = unconfirmed
+        with self.assertRaisesRegex(OSError, "membership query failed"):
+            scope.start(["fixture"], deadline=self.deadline)
+        self.resume.assert_not_called()
+        self.root.kill.assert_called_once()
+        self.terminate.assert_called_once_with(777)
+        scope.close()
+
+    def test_no_unverified_posix_containment_fallback(self):
+        with patch.object(self.winjob, "_WINDOWS", False):
+            with self.assertRaisesRegex(NotImplementedError, "Windows-only"):
+                self.winjob.OwnedJob("engine")
+        self.make.assert_not_called()
+        self.spawn.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -134,6 +134,50 @@ class TestWinJob(unittest.TestCase):
                 if held is not None:
                     held.end()
 
+    def test_private_lifeline_job_reaps_descendants_without_touching_other_scope(self):
+        from serve import lifeline, winjob
+        from unittest.mock import patch
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        sleeper = "import time; time.sleep(120)"
+        # Root exits voluntarily, leaving a descendant inside its job.
+        parent_code = ("import subprocess, sys; "
+                       "subprocess.Popen([sys.executable, '-I', '-S', '-c', "
+                       + repr(sleeper) + "], close_fds=True)")
+        engine = winjob.OwnedJob("engine")
+        def cleanup(scope):
+            if scope.snapshot().closed:
+                return
+            scope.terminate_and_wait(10)
+            scope.close()
+        self.addCleanup(cleanup, engine)
+        vision = winjob.OwnedJob("vision")
+        self.addCleanup(cleanup, vision)
+        self.assertNotEqual(engine.scope_id, vision.scope_id)
+        # No persistent per-user records in this in-process test.
+        with patch.object(lifeline.procs, "write_record", return_value=None):
+            root = lifeline.popen([python, "-I", "-S", "-c", parent_code], role="engine",
+                                  owned_job=engine, owned_deadline=time.monotonic() + 30,
+                                  stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            other = lifeline.popen([python, "-I", "-S", "-c", sleeper], role="vision",
+                                   owned_job=vision, owned_deadline=time.monotonic() + 30,
+                                   stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertEqual(root.wait(timeout=10), 0)
+        status = engine.snapshot()
+        self.assertTrue(status.assigned and status.resumed)
+        self.assertEqual(status.root_exit_code, 0)
+        self.assertGreaterEqual(status.active_processes, 1)
+        with self.assertRaisesRegex(RuntimeError, "nonempty"):
+            engine.close()
+        status = engine.terminate_and_wait(10)
+        self.assertEqual(status.active_processes, 0)
+        engine.close()
+        self.assertIsNone(other.poll())
+        self.assertGreaterEqual(vision.snapshot().active_processes, 1)
+        self.assertEqual(vision.terminate_and_wait(10).active_processes, 0)
+        vision.close()
+
     def test_elsewhere_or_without_a_process_it_is_a_no_op(self):
         from serve.winjob import contain
         self.assertFalse(contain(None))
