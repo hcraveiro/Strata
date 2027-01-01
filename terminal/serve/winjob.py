@@ -277,6 +277,12 @@ class OwnedJob:
         self._root = None
         self._used = self._assigned = self._resumed = False
 
+    @property
+    def root(self):
+        """Captured Popen identity, including a failed start; never a PID lookup."""
+        with self._lock:
+            return self._root
+
     def _require_open(self):
         if self._job is None:
             raise RuntimeError("private job is closed")

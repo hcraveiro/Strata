@@ -993,5 +993,263 @@ class PrivateJobOwnershipTests(unittest.TestCase):
         self.spawn.assert_not_called()
 
 
+class NativeConstructorOwnershipTests(unittest.TestCase):
+    """Actual constructor paths, portable process/Win32 stubs only."""
+
+    def setUp(self):
+        import queue
+        import subprocess
+        import time
+        from . import lifecycle_native, server
+        self.native, self.server = lifecycle_native, server
+        self.queue, self.subprocess, self.time = queue, subprocess, time
+        self.jobs = []
+        self.start_lines = ("INFO engine=fixture\n", "READY 4096 stop\n")
+        self.after_spawn = lambda root: root
+        self.make_job = Mock(side_effect=self.job)
+        self.spawn = Mock(side_effect=self.popen)
+        self.orphans = Mock(side_effect=AssertionError("legacy orphan scan"))
+        for target, name, value in ((lifecycle_native, "OwnedJob", self.make_job),
+                                    (server, "popen", self.spawn),
+                                    (server, "end_leftover_engines", self.orphans)):
+            p = patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def job(self, role):
+        job = SimpleNamespace(role=role, root=None, closed=False)
+        def snapshot():
+            root = job.root
+            code = root.poll() if root is not None else None
+            return SimpleNamespace(role=role, root_pid=root.pid if root is not None else None,
+                                   root_exit_code=code, assigned=root is not None,
+                                   resumed=root is not None, closed=job.closed,
+                                   active_processes=None if job.closed else int(root is not None and code is None))
+        def terminate(timeout):
+            if job.root is not None:
+                job.root.finish(1)
+            return snapshot()
+        def close():
+            self.assertEqual(snapshot().active_processes, 0)
+            job.closed = True
+        job.snapshot = Mock(side_effect=snapshot)
+        job.terminate_and_wait = Mock(side_effect=terminate)
+        job.close = Mock(side_effect=close)
+        self.jobs.append(job)
+        return job
+
+    def popen(self, what, argv, *, role, owned_job, owned_deadline, **kw):
+        self.assertEqual(role, owned_job.role)
+        self.assertIs(owned_job, self.jobs[-1])
+        self.assertIsNone(owned_job.root)
+        self.assertEqual(kw["stdin"], self.subprocess.PIPE)
+        self.assertEqual(kw["stdout"], self.subprocess.PIPE)
+        self.assertTrue(kw["text"])
+        lines = self.queue.Queue()
+        for line in self.start_lines:
+            lines.put_nowait(line)
+        root = SimpleNamespace(pid=100 + len(self.jobs), stdin=Mock(), stdout=Mock(),
+                               poll=Mock(return_value=None), returncode=None)
+        root.stdout.readline.side_effect = lambda size: lines.get(timeout=10)
+        def finish(code):
+            if root.poll() is None:
+                root.returncode = code
+                root.poll.return_value = code
+                lines.put_nowait("")
+        def write(line):
+            self.assertEqual(line, "QUIT\n")
+            finish(0)
+            return len(line)
+        def wait(timeout):
+            if root.poll() is None:
+                raise self.subprocess.TimeoutExpired(argv, timeout)
+            return root.poll()
+        root.finish = finish
+        root.stdin.write.side_effect = write
+        root.wait = Mock(side_effect=wait)
+        owned_job.root = root
+        return self.after_spawn(root)
+
+    def owner(self, role="engine", *, deadline=None):
+        owner = self.native.NativeProcessOwner(
+            role, 42, self.time.monotonic() + 5 if deadline is None else deadline)
+        self.addCleanup(owner.close, graceful=False)
+        return owner
+
+    def engine(self, owner):
+        return owner.build("strata-fixture.exe", ["--max-context", "4096"])
+
+    def vision(self, owner):
+        return owner.build(dict(exe="vision-fixture.exe", model="model.gguf",
+                                mmproj="mmproj.gguf", max_tokens=300))
+
+    def assert_clean(self, owner):
+        info = owner.snapshot()
+        self.assertTrue(info["closed"])
+        self.assertFalse(info["reader_alive"])
+        self.assertFalse(info["writer_alive"])
+        self.assertFalse(info["ready"])
+        self.assertTrue(info["job"].closed)
+        root = owner.job.root
+        self.assertIsNotNone(root.poll())
+        root.stdin.close.assert_called_once()
+        root.stdout.close.assert_called_once()
+
+    def test_actual_engine_constructor_uses_exact_owned_start(self):
+        owner = self.owner()
+        engine = self.engine(owner)
+        self.assertIs(engine, owner.resource)
+        self.assertIs(engine.proc, owner.job.root)
+        self.assertIs(engine.lines, owner._lines)
+        self.assertIs(engine.pump, owner._reader)
+        self.assertEqual(engine.gen, 42)
+        self.assertEqual(engine.max_context, 4096)
+        self.assertEqual(engine.info["engine"], "fixture")
+        self.assertTrue(owner.snapshot()["ready"])
+        self.assertFalse(engine.alive())
+        self.spawn.assert_called_once()
+        self.orphans.assert_not_called()
+        owner.close()
+        self.assert_clean(owner)
+        owner.job.root.stdin.write.assert_called_once_with("QUIT\n")
+
+    def test_actual_vision_constructor_owns_ready_pump_and_work_dir(self):
+        self.start_lines = ("READY 64 own\n",)
+        owner = self.owner("vision")
+        vision = self.vision(owner)
+        directory = vision.dir
+        self.assertIs(vision.proc, owner.job.root)
+        self.assertEqual(vision.gen, 42)
+        self.assertEqual(vision.reader, "own")
+        self.assertTrue(directory.is_dir())
+        self.assertTrue(owner.snapshot()["ready"])
+        self.assertFalse(vision.alive())
+        with self.assertRaisesRegex(RuntimeError, "not enabled"):
+            vision.encode(b"not an image")
+        with self.assertRaisesRegex(RuntimeError, "lifecycle effect"):
+            vision.restart()
+        with self.assertRaisesRegex(RuntimeError, "own stdout pump"):
+            vision._readline(1, "fixture")
+        owner.close()
+        self.assertFalse(directory.exists())
+        self.assert_clean(owner)
+
+    def test_no_legacy_engine_execution_restart_or_close(self):
+        owner = self.owner()
+        engine = self.engine(owner)
+        with self.assertRaises(self.server.EngineDied):
+            next(engine.generate([1], 1, {}, threading.Event()))
+        with self.assertRaisesRegex(RuntimeError, "lifecycle effect"):
+            engine.restart()
+        with self.assertRaisesRegex(RuntimeError, "reinitialized"):
+            engine.__init__("other.exe", [])
+        with self.assertRaisesRegex(RuntimeError, "teardown"):
+            engine.close()
+        with self.assertRaisesRegex(RuntimeError, "not enabled"):
+            engine._send("GEN 1 1")
+        with self.assertRaisesRegex(RuntimeError, "own stdout pump"):
+            engine._pump()
+        owner.job.root.stdin.write.assert_not_called()
+        self.spawn.assert_called_once()
+
+    def test_constructor_error_line_is_not_retried(self):
+        self.start_lines = ("ERR fixture startup failure\n",)
+        owner = self.owner()
+        with self.assertRaises(self.native.NativeStartError):
+            self.engine(owner)
+        self.assert_clean(owner)
+        self.spawn.assert_called_once()
+        self.orphans.assert_not_called()
+        owner.job.root.stdin.write.assert_not_called()
+
+    def test_invalid_ready_does_not_confirm_start(self):
+        self.start_lines = ("READY 0\n",)
+        owner = self.owner()
+        with self.assertRaisesRegex(self.native.NativeStartError, "invalid native READY"):
+            self.engine(owner)
+        self.assert_clean(owner)
+        self.spawn.assert_called_once()
+
+    def test_deadline_expires_during_spawn_before_pump(self):
+        now = [0.0]
+        def expire(root):
+            now[0] = 2.0
+            return root
+        self.after_spawn = expire
+        with patch.object(self.native.time, "monotonic", side_effect=lambda: now[0]):
+            owner = self.owner(deadline=1.0)
+            with self.assertRaisesRegex(TimeoutError, "startup deadline"):
+                self.engine(owner)
+        self.assertIsNone(owner._reader)
+        self.assert_clean(owner)
+        owner.job.root.stdin.write.assert_not_called()
+
+    def test_spawn_wrapper_failure_retains_exact_root_and_pipes(self):
+        def fail(root):
+            raise OSError("wrapper failed after spawn")
+        self.after_spawn = fail
+        owner = self.owner()
+        with self.assertRaisesRegex(OSError, "wrapper failed"):
+            self.engine(owner)
+        self.assertIs(owner.proc, owner.job.root)
+        self.assert_clean(owner)
+
+    def test_cleanup_retry_never_relaunches_or_closes_live_pipes(self):
+        owner = self.owner()
+        self.engine(owner)
+        terminate = owner.job.terminate_and_wait.side_effect
+        owner.job.terminate_and_wait.side_effect = TimeoutError("fixture cleanup")
+        with self.assertRaisesRegex(TimeoutError, "fixture cleanup"):
+            owner.close(graceful=False)
+        self.assertFalse(owner.snapshot()["closed"])
+        owner.job.close.assert_not_called()
+        owner.job.root.stdin.close.assert_not_called()
+        owner.job.root.stdout.close.assert_not_called()
+        with self.assertRaisesRegex(self.native.NativeStartError, "one-use"):
+            self.engine(owner)
+        owner.job.terminate_and_wait.side_effect = terminate
+        owner.close(graceful=False)
+        self.assert_clean(owner)
+        self.spawn.assert_called_once()
+
+    def test_replaced_resource_process_does_not_redirect_teardown(self):
+        owner = self.owner()
+        engine = self.engine(owner)
+        successor = SimpleNamespace(stdin=Mock(), stdout=Mock(), poll=Mock(return_value=None))
+        engine.proc = successor
+        self.assertFalse(owner.snapshot()["ready"])
+        owner.close(graceful=False)
+        self.assert_clean(owner)
+        self.assertIs(engine.proc, successor)
+        successor.stdin.write.assert_not_called()
+        successor.stdin.close.assert_not_called()
+        successor.stdout.close.assert_not_called()
+        successor.poll.assert_not_called()
+
+    def test_direct_unbound_constructor_refuses_before_spawn(self):
+        owner = self.owner()
+        with self.assertRaisesRegex(self.native.NativeStartError, "binding mismatch"):
+            self.server.StrataEngine("strata-fixture.exe", [], owned_start=owner)
+        self.spawn.assert_not_called()
+        self.make_job.assert_not_called()
+
+    def test_aux_cleanup_retry_after_job_already_closed(self):
+        self.start_lines = ("READY 64 own\n",)
+        owner = self.owner("vision")
+        vision = self.vision(owner)
+        directory = vision.dir
+        with patch.object(self.native.shutil, "rmtree", side_effect=OSError("directory busy")):
+            with self.assertRaisesRegex(OSError, "directory busy"):
+                owner.close()
+        self.assertTrue(owner.job.closed)
+        self.assertFalse(owner.snapshot()["closed"])
+        self.assertTrue(directory.exists())
+        owner.close()
+        self.assertFalse(directory.exists())
+        owner.job.close.assert_called_once()
+        owner.job.terminate_and_wait.assert_called_once()
+        self.assert_clean(owner)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1025,7 +1025,15 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 inkling: bool = False, muse: bool = False):
+                 inkling: bool = False, muse: bool = False, *, owned_start=None):
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned engine cannot be reinitialized")
+        if owned_start is not None:
+            from .lifecycle_native import NativeProcessOwner
+            if type(owned_start) is not NativeProcessOwner or lazy or cpus or _attempt or retry_args or retry_vram_args:
+                raise ValueError("explicit one-use native engine start required")
+            owned_start.bind(self, "engine")
+            self._owned_start = owned_start
         # #6984: the start retries below re-enter this __init__ with ten positional values, and restart() re-enters it
         # from self.spawn: this engine keeps the shape hint it was built with instead of losing it on the way.
         inkling = bool(inkling) or getattr(self, "_shape_inkling", False)
@@ -1076,6 +1084,26 @@ class StrataEngine:
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
+        if owned_start is not None:
+            # No legacy orphan scan, auto-retry, narrator or ready worker.
+            self.log = appendlog.open_append(log) if log else subprocess.DEVNULL
+            owned_start.own_aux(self, log=self.log)
+            self.proc = owned_start.launch(self, "the Strata engine", [exe, "--serve", *args],
+                                           cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=self.log, text=True, encoding="utf-8", errors="replace",
+                                           bufsize=1, env=env)
+            words = owned_start.read_ready(self, self._update_info)
+            self.max_context = self.known_ctx = int(words[1])
+            self.can_stop = "stop" in words[2:]
+            self.can_hold = "hold" in words[2:]
+            self.can_hold_batch = "holdb" in words[2:]
+            self.gen = owned_start.generation
+            self.lines, self.pump = owned_start._lines, owned_start._reader
+            self.unloaded = False
+            # This startup-only path must never be treated as a legacy live
+            # inference engine. Future MLR dispatch will explicitly enable it.
+            owned_start.confirm_ready(self)
+            return
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
@@ -1365,6 +1393,8 @@ class StrataEngine:
         return False
 
     def _pump(self):
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned engine has its own stdout pump")
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
@@ -1594,6 +1624,8 @@ class StrataEngine:
         close() ends and waits for the old process first (EngineStuck when it cannot be ended).  A start that still
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
         (PR #637)."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned engine requires a new lifecycle effect")
         info = dict(self.info)
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
@@ -1654,6 +1686,8 @@ class StrataEngine:
         them (`ctl`) before it sends or reads anything there.  VRAM and SAVE / RESTORE read the same lines for their
         answer; run beside an admission they took its PP / T / BADM lines, and the admission its answer.  They take the
         lines like a request does.  One request at a time: nothing to take."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned engine control is not enabled")
         ctl = self.__dict__.get("ctl")
         if not self.batch or ctl is None or self._ctl_held:
             yield
@@ -1931,6 +1965,8 @@ class StrataEngine:
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def _send(self, text: str):
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned engine control is not enabled")
         btrace("send>", text[:60])
         try:
             with self.wlock:
@@ -3743,6 +3779,8 @@ class StrataEngine:
     def _silent(self, what: str) -> EngineSilent:
         """#481: end an engine that lost step with the server (its main thread waits for a command the server never
         sends), so the next request starts it again: killed now, its GPU and RAM go back with the process."""
+        if getattr(self, "_owned_start", None) is not None:
+            return EngineSilent("owned engine requires lifecycle teardown")
         self.silent_note = ("The engine and the server lost step (issue #481; a very slow PC can raise "
                             "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please add "
                             "the end of the engine log to github.com/Niko1221/Strata/issues/481.")
@@ -3758,6 +3796,8 @@ class StrataEngine:
     def end_for_restart(self) -> None:
         """End the engine now and mark it ended, so the next request starts it again (#3961: a run that stopped without its end event left the two sides
         out of step; the restart is what puts them back)."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned engine requires lifecycle teardown")
         self.ended = True
         try:
             self.proc.kill()
@@ -3872,6 +3912,8 @@ class StrataEngine:
         """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can take
         a while; ENGINE_QUIT_WAIT_S), then terminate (ENGINE_TERM_WAIT_S), then kill (ENGINE_KILL_WAIT_S).  Raises
         EngineStuck when it still runs after all three."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned engine requires lifecycle teardown")
         if self.proc is None:
             return
         try:
@@ -3954,15 +3996,25 @@ class Vision:
                 pass
         return Path(tempfile.mkdtemp(prefix="strata-vision-"))
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False, *, owned_start=None):
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned vision cannot be reinitialized")
+        if owned_start is not None:
+            from .lifecycle_native import NativeProcessOwner
+            if type(owned_start) is not NativeProcessOwner or lazy or cfg.get("elastic") is True:
+                raise ValueError("explicit one-use native vision start required")
+            owned_start.bind(self, "vision")
+            self._owned_start = owned_start
         args = self.reader_args(cfg)
         self.dir = self.work_dir()
+        if owned_start is not None:
+            owned_start.own_aux(self, directory=self.dir)
         self.spawn = (args, log, env)                   # to start it again after an unload
         # AMD: the GPU reader (strata-vision-hip) has the CPU reader (strata-vision, same program, no GPU runtime) to
         # fall back on when it does not start; _start switches to it by itself
         # the NVIDIA reader (strata-vision) is the CPU reader too, without --gpu: a GPU reader that does not start, resident or on demand, reads on the
         # processor instead of ending the launch (owner, 2026-11-10); the person's image limit stays
-        cpu = vision_reader.cpu_fallback(cfg, same_program=True)
+        cpu = None if owned_start is not None else vision_reader.cpu_fallback(cfg, same_program=True)
         self.fallback = (self.reader_args(cpu), log, env) if cpu else None
         self.gpu_spawn, self.cpu_spawn = self.spawn, self.fallback   # an on-demand reader tries the GPU one again at every start
         self.on_cpu = False                             # the CPU reader is what runs (the GPU one did not start, or there was no room)
@@ -3985,6 +4037,17 @@ class Vision:
         self.requires_engine_turn = bool(cfg.get("gpu")) or self.elastic
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
+        if owned_start is not None:
+            self.proc = owned_start.launch(self, "the image encoder", args, stdin=subprocess.PIPE,
+                                           stdout=subprocess.PIPE, stderr=log or subprocess.DEVNULL,
+                                           text=True, encoding="utf-8", errors="replace", bufsize=1,
+                                           env=env, cwd=self.dir)
+            words = owned_start.read_ready(self)
+            self.reader = words[2] if len(words) > 2 else None
+            self.gen = owned_start.generation
+            # Keep stopped=True until a future owned dispatch path is wired.
+            owned_start.confirm_ready(self)
+            return
         if not lazy and not self.elastic:
             try:
                 self._start()
@@ -4046,6 +4109,8 @@ class Vision:
         """Start the reader.  When a GPU reader that has a CPU reader to fall back on does not start (the GPU runtime does not
         load, the card is not in its build, the card is busy), the CPU reader is started instead, for good, with one log line
         and no question."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned vision requires a new lifecycle effect")
         try:
             self._start_gpu_reader()
         except (RuntimeError, OSError) as e:
@@ -4064,6 +4129,8 @@ class Vision:
         vision_reader.retry_gpu_start): a new spawn may start while less than CONTEXT_RETRY_BUDGET_S have passed since the first one started, at most CONTEXT_RETRIES
         times, CONTEXT_RETRY_WAIT_S apart.  Every other start, and the last failure, are `_start_reader`'s as before (the CPU reader follows in `_start`).
         STRATA_VIT_PROF=1 (the reader's diagnostic switch) prints the retry count and the time of a start that needed one."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned vision requires a new lifecycle effect")
         args, log, _env = self.spawn
         retries = 0
         first = time.monotonic()                      # the first spawn's start: a new spawn may start only within vision_reader.CONTEXT_RETRY_BUDGET_S of it
@@ -4115,6 +4182,8 @@ class Vision:
         return True
 
     def _start_reader(self):
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned vision requires a new lifecycle effect")
         args, log, env = self.spawn
         self._ensure_dir()
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
@@ -4163,6 +4232,8 @@ class Vision:
         The wait has ONE deadline of `timeout` s (None: for ever); on it the reader is killed and the read raises RuntimeError, as `_readline` does.  A
         reader whose process has ended while a debugger or a child still holds its pipe open counts as ended after READY_GRACE_S.  The thread that
         reads stops at the answer, so the encode answers that follow are never taken by it."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned vision has its own stdout pump")
         proc = self.proc
         got: queue.Queue = queue.Queue()
 
@@ -4210,6 +4281,8 @@ class Vision:
     def _readline(self, timeout: float, what: str) -> str:
         """One line from the encoder, waiting at most `timeout` s (#1317).  On a timeout the encoder is killed, so the
         next request starts a fresh one, and the read raises RuntimeError instead of holding the request turn."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned vision has its own stdout pump")
         proc = self.proc
         got: queue.Queue = queue.Queue()
 
@@ -4256,6 +4329,8 @@ class Vision:
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned vision requires a new lifecycle effect")
         with self.lock:
             if self.proc is not None:
                 try:
@@ -4468,6 +4543,8 @@ class Vision:
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned vision encoding is not enabled")
         data = self.normalize(source if isinstance(source, bytes) else self.load(source))
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
@@ -4522,6 +4599,8 @@ class Vision:
                   "tokens' from the reader's log with the report", flush=True)
 
     def close(self):
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned vision requires lifecycle teardown")
         with self.lock:
             proc, self.proc = self.proc, None
             if proc is None:

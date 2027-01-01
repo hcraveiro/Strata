@@ -178,6 +178,50 @@ class TestWinJob(unittest.TestCase):
         self.assertEqual(vision.terminate_and_wait(10).active_processes, 0)
         vision.close()
 
+    def test_native_constructors_use_private_jobs_and_owned_pumps(self):
+        from serve import lifeline, server
+        from serve.lifecycle_native import NativeProcessOwner
+        from unittest.mock import patch
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        real_popen = server.popen
+
+        def spawn(what, argv, *, role, **kw):
+            self.assertIn(role, ("engine", "vision"))
+            self.assertEqual(kw["owned_job"].role, role)
+            expected = "READY 4096 stop" if role == "engine" else "READY 64 own"
+            # Exercise the actual constructor and lifeline, substituting only
+            # the executable. No native model, GPU or untrusted command.
+            script = ("import sys; print(" + repr(expected) + ", flush=True); "
+                      "sys.exit(0 if sys.stdin.readline() == 'QUIT\\n' else 3)")
+            return real_popen(what, [python, "-I", "-S", "-u", "-c", script], role=role, **kw)
+
+        engine = NativeProcessOwner("engine", 11, time.monotonic() + 30)
+        vision = NativeProcessOwner("vision", 12, time.monotonic() + 30)
+        self.addCleanup(engine.close, graceful=False)
+        self.addCleanup(vision.close, graceful=False)
+        with patch.object(server, "popen", side_effect=spawn), \
+                patch.object(lifeline.procs, "write_record", return_value=None):
+            e = engine.build("strata-fixture.exe", [])
+            v = vision.build(dict(exe="vision-fixture.exe", model="model.gguf",
+                                  mmproj="mmproj.gguf", max_tokens=300))
+        self.assertEqual(e.gen, 11)
+        self.assertEqual(v.gen, 12)
+        self.assertTrue(engine.snapshot()["ready"])
+        self.assertTrue(vision.snapshot()["ready"])
+        self.assertNotEqual(engine.job.snapshot().scope_id, vision.job.snapshot().scope_id)
+        self.assertFalse(e.alive())
+        self.assertFalse(v.alive())
+        engine.close()
+        self.assertTrue(engine.snapshot()["closed"])
+        self.assertFalse(engine.snapshot()["reader_alive"])
+        self.assertEqual(engine.job.snapshot().root_exit_code, 0)
+        self.assertTrue(vision.snapshot()["ready"])
+        self.assertIsNone(vision.proc.poll())
+        vision.close()
+        self.assertTrue(vision.snapshot()["closed"])
+        self.assertFalse(vision.snapshot()["reader_alive"])
+        self.assertEqual(vision.job.snapshot().root_exit_code, 0)
+
     def test_elsewhere_or_without_a_process_it_is_a_no_op(self):
         from serve.winjob import contain
         self.assertFalse(contain(None))
