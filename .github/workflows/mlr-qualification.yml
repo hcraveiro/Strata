@@ -13,8 +13,8 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: '5626e36da9c061660266321381e277ad99472640'
-  EXPECTED_MLR_TESTS: '297'
+  SOURCE_SHA: '85ae63f78fd4e06d884cc6b89b3e3b3c98b9417b'
+  EXPECTED_MLR_TESTS: '310'
 
 jobs:
   linux:
@@ -391,12 +391,17 @@ jobs:
               # The private job must be exercised on Windows, not silently skipped.
               @'
           import sys, xml.etree.ElementTree as ET
-          name = "test_private_lifeline_job_reaps_descendants_without_touching_other_scope"
-          cases = [c for c in ET.parse(sys.argv[1]).iter("testcase")
-                   if c.get("name") == name and c.get("classname", "").endswith("test_winjob.TestWinJob")]
-          if len(cases) != 1 or any(c.find(tag) is not None for c in cases for tag in ("error", "failure", "skipped")):
-              sys.exit("Required private Windows job test missing, duplicated, failed or skipped")
-          print("Required private Windows job test: PASS")
+          required = {
+              "test_private_lifeline_job_reaps_descendants_without_touching_other_scope": "Required private Windows job test",
+              "test_native_constructors_use_private_jobs_and_owned_pumps": "Required native constructor ownership test",
+          }
+          report = ET.parse(sys.argv[1])
+          for name, label in required.items():
+              cases = [c for c in report.iter("testcase")
+                       if c.get("name") == name and c.get("classname", "").endswith("test_winjob.TestWinJob")]
+              if len(cases) != 1 or any(c.find(tag) is not None for c in cases for tag in ("error", "failure", "skipped")):
+                  sys.exit(f"{label} missing, duplicated, failed or skipped")
+              print(f"{label}: PASS")
           '@ | python - (Join-Path $scratch 'check/py-serve.xml')
               if ($LASTEXITCODE -ne 0) { throw "Required private Windows job qualification failed" }
           } finally {
