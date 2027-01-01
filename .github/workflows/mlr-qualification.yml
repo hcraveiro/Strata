@@ -13,8 +13,8 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: '6aaa817c03cf1a5a84e6c9ff83990df9a6ba6b61'
-  EXPECTED_MLR_TESTS: '339'
+  SOURCE_SHA: 'dfb5d91a0181a80e86c9284e317689f89fc21f73'
+  EXPECTED_MLR_TESTS: '350'
 
 jobs:
   linux:
@@ -60,6 +60,14 @@ jobs:
       - name: Verify checked-out SHA
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Q4-Lite native CPU fence contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/strata-mlr-fence.XXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          g++ -std=c++17 -Wall -Wextra -Werror -pedantic engine/tests/q4lite/q4_mlr_fence_test.cpp -o "$scratch/q4_mlr_fence_test"
+          timeout 30 "$scratch/q4_mlr_fence_test"
       - name: Isolated Python environment
         shell: bash
         run: |
@@ -395,6 +403,7 @@ jobs:
               "test_private_lifeline_job_reaps_descendants_without_touching_other_scope": "Required private Windows job test",
               "test_native_constructors_use_private_jobs_and_owned_pumps": "Required native constructor ownership test",
               "test_native_request_uses_owned_resident_pipe_without_process_exit": "Required resident native request pipe test",
+              "test_native_reusable_boundary_preserves_resident_pipe": "Required reusable native boundary test",
           }
           report = ET.parse(sys.argv[1])
           for name, label in required.items():
@@ -413,3 +422,121 @@ jobs:
         run: |
           $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-0'
           if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }
+  windows_native:
+    name: Windows CUDA 13.0 SM86 standalone Q4-Lite compile
+    needs: windows
+    runs-on: [self-hosted, windows, x64, strata]
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Validate native account and filesystem isolation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator membership detected' }
+          if (($identity.Name -split '\\')[-1] -ne 'strata-runner') { throw 'Unexpected runner account' }
+          $denied = $false
+          try {
+              Get-ChildItem -LiteralPath 'C:\github-actions-runner\ois' -ErrorAction Stop | Out-Null
+          } catch [System.UnauthorizedAccessException] {
+              $denied = $true
+          }
+          if (-not $denied) { throw 'OIS directory readable or denial not established' }
+      - name: Validate requested SHA
+        run: |
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid source SHA' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify checked-out SHA
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) { throw 'Source SHA mismatch' }
+      - name: Compile actual standalone Q4-Lite target
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
+          @'
+          import hashlib, os, pathlib, re, runpy, shutil, subprocess, sys
+          root=pathlib.Path.cwd()
+          scratch=pathlib.Path(os.environ["RUNNER_TEMP"])/("strata-mlr-q4-native-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
+          scratch.mkdir(exist_ok=False)
+          try:
+              cuda=pathlib.Path(os.environ["ProgramFiles"])/"NVIDIA GPU Computing Toolkit"/"CUDA"/"v13.0"
+              nvcc=cuda/"bin"/"nvcc.exe"
+              obj=cuda/"bin"/"cuobjdump.exe"
+              assert nvcc.is_file() and obj.is_file()
+              version=subprocess.check_output([str(nvcc),"--version"],text=True,timeout=30)
+              print(version,flush=True)
+              assert "release 13.0, V13.0.88" in version
+              check=runpy.run_path(str(root/"tools"/"check"))
+              ctx=check["Scratch"](str(scratch/"check"),True)
+              env,why=check["msvc_env"](ctx.env())
+              assert not why,why
+              env={k.upper():v for k,v in env.items()}
+              env["CUDA_PATH"]=str(cuda)
+              env["PATH"]=str(cuda/"bin")+os.pathsep+env["PATH"]
+              env["TMP"]=env["TEMP"]=env["TMPDIR"]=str(scratch/"tmp")
+              (scratch/"tmp").mkdir()
+              for name in ("cl","cmake","ninja","dumpbin"):
+                  assert shutil.which(name,path=env["PATH"]),name
+              print("FREE_DISK_GIB",round(shutil.disk_usage(scratch).free/2**30,2),flush=True)
+              assert shutil.disk_usage(scratch).free>=15*2**30
+              build=scratch/"build"
+              def run(label,cmd,limit):
+                  log=scratch/(label+".log")
+                  rc,secs=check["run_cmd"](cmd,str(root),env,limit,str(log))
+                  print(label,"exit",rc,"seconds",round(secs,1),flush=True)
+                  for line in log.read_text(encoding="utf-8",errors="replace").splitlines()[-100:]:
+                      print(line.encode("ascii","backslashreplace").decode("ascii"),flush=True)
+                  if rc!=0: raise SystemExit(1)
+              # q4_serve.hpp belongs to the standalone target, NOT the
+              # unified strata.exe target with STRATA_GEOMETRY=q4_lite.
+              run("configure",["cmake","-S","engine/src/q4lite","-B",str(build),"-G","Ninja",
+                  "-DCMAKE_BUILD_TYPE=Release","-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                  "-DQ4LITE_CUDA_ARCH=86-real","-DQ4LITE_HIP=OFF","-DQ4LITE_BW_Q4=ON",
+                  "-DQ4LITE_VENDORED_ZSTD=ON","-DSTRATA_GEOMETRY=q4_lite",
+                  "-DCMAKE_CUDA_COMPILER="+nvcc.as_posix(),"-DCUDAToolkit_ROOT="+cuda.as_posix()],600)
+              cache=(build/"CMakeCache.txt").read_text(encoding="utf-8",errors="strict")
+              assert re.search(r"(?m)^STRATA_GEOMETRY:STRING=q4_lite$",cache)
+              assert re.search(r"(?m)^Q4LITE_CUDA_ARCH:STRING=86-real$",cache)
+              assert re.search(r"(?m)^Q4LITE_BW_Q4:BOOL=ON$",cache)
+              import json
+              commands=json.loads((build/"compile_commands.json").read_text(encoding="utf-8"))
+              main=root/"engine"/"src"/"q4lite"/"q4_main.cpp"
+              assert any((pathlib.Path(item["directory"])/item["file"]).resolve()==main.resolve() for item in commands), "Modified native serve path not in build"
+              print("EXACT_TARGET=strata-q4-lite STANDALONE_ONLY=1",flush=True)
+              run("build",["cmake","--build",str(build),"--target","strata-q4-lite","-j","1"],5400)
+              binary=build/"strata-q4-lite.exe"
+              assert binary.is_file() and binary.stat().st_size>0
+              payload=binary.read_bytes()
+              assert b"mlr_fence_v1" in payload and b"MLR_FENCED " in payload, "Native fence capability absent from linked executable"
+              print("SHA256",hashlib.sha256(payload).hexdigest(),flush=True)
+              del payload
+              elf=subprocess.check_output([str(obj),"--list-elf",str(binary)],env=env,text=True,errors="replace",timeout=120)
+              matches=[line for line in elf.splitlines() if "sm_86" in line]
+              assert matches,"SM86 cubin missing"
+              print("\n".join(matches[:5]),flush=True)
+              dumpbin=shutil.which("dumpbin",path=env["PATH"])
+              assert dumpbin and pathlib.Path(dumpbin).is_file()
+              deps=subprocess.check_output([dumpbin,"/DEPENDENTS",str(binary)],env=env,text=True,errors="replace",timeout=120)
+              print(deps.encode("ascii","backslashreplace").decode("ascii"),flush=True)
+              assert not re.search(r"(?im)^\s*[^\r\n]*(?:ggml|mmq)[^\r\n]*\.dll\s*$",deps)
+              subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--sources"], env=env, check=True, timeout=300)
+              subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--nm", "", str(binary)], env=env, check=True, timeout=600)
+              subprocess.run([sys.executable, str(root/"tools"/"check_no_mmq.py"), "--nm", "", "--cuobjdump", str(obj), "--tool-timeout", "600", str(binary)], env=env, check=True, timeout=660)
+              print("Standalone Q4-Lite CUDA13 SM86 native compile/link PASS (no GPU execution; not unified engine)",flush=True)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | & $python -I -
+          exit $LASTEXITCODE
+      - name: Clean build scratch
+        if: always()
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP 'strata-mlr-q4-native-${{ github.run_id }}-${{ github.run_attempt }}'
+          if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
