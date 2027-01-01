@@ -1818,5 +1818,180 @@ class NativeRequestDispatchTests(unittest.TestCase):
         self.assertIs(self.path.snapshot()["resource"], self.resource.OWNED)
 
 
+class NativeReusableBoundaryTests(unittest.TestCase):
+    # Reuse the same actual constructor and coordinator setup. The native
+    # C++ handler has its own CPU-only test; these are transport contract tests.
+    job = NativeRequestDispatchTests.job
+    popen = NativeRequestDispatchTests.popen
+    scope = NativeRequestDispatchTests.scope
+    recovery_evidence = NativeRequestDispatchTests.recovery_evidence
+    recover = NativeRequestDispatchTests.recover
+    unlocked = NativeRequestDispatchTests.unlocked
+    make_path = NativeRequestDispatchTests.make_path
+    clean_fixture_owners = NativeRequestDispatchTests.clean_fixture_owners
+    observe = NativeRequestDispatchTests.observe
+    load = NativeRequestDispatchTests.load
+    assert_unknown = NativeRequestDispatchTests.assert_unknown
+    admit = NativeRequestDispatchTests.admit
+    emit = NativeRequestDispatchTests.emit
+    assert_uncertain_request = NativeRequestDispatchTests.assert_uncertain_request
+
+    def setUp(self):
+        NativeEffectBindingTests.setUp(self)
+        self.start_lines = ("INFO engine=strata-q4-lite-serve-0\n",
+                            "READY 4096 stop mlr_fence_v1\n")
+        self.make_path()
+        self.load()
+        self.owner = self.backend._scopes["engine"].owner
+        self.root = self.owner.proc
+        self.original_write = self.root.stdin.write.side_effect
+        self.nonces = []
+        self.turns = 0
+
+    def run_request(self, ticket, *, ids=(1, 2, 3), timeout=5.0):
+        return self.backend.run_inference(self.path._coordinator, ticket,
+                                          ids=ids, max_new=8, timeout=timeout)
+
+    def serve(self, transcripts, *, fence=None, stop=None):
+        def write(line):
+            if line == "QUIT\n":
+                return self.original_write(line)
+            if line.startswith("GEN "):
+                replies = transcripts[self.turns]
+                self.turns += 1
+                self.emit(*replies)
+            elif line.startswith("MLR_FENCE "):
+                nonce = line.split()[1]
+                self.assertEqual(len(nonce), 32)
+                self.assertNotIn(nonce, self.nonces)
+                self.nonces.append(nonce)
+                if fence is None:
+                    self.emit(f"MLR_FENCED {nonce}\n")
+                else:
+                    fence(nonce)
+            elif line == "STOP\n" and stop is not None:
+                stop()
+            else:
+                self.fail("unexpected native command")
+            return len(line)
+        self.root.stdin.write.side_effect = write
+
+    def test_two_requests_reuse_exact_resident_process_and_prefix(self):
+        self.serve([
+            ("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n"),
+            ("RESUME 3\n", "PP 5 5 1 2000\n", "T 8\n",
+             "DONE 1 5 1.0 2.0 stop 0 0 3 0 0\n"),
+        ])
+        first = self.run_request(self.admit("first"))
+        second = self.run_request(self.admit("second"), ids=(1, 2, 3, 7, 9))
+        for result in (first, second):
+            self.assertIs(result.report.code, self.code.OK)
+            self.assertIsNone(result.error)
+            self.assertIsNotNone(result.done.boundary_nonce)
+        self.assertEqual(first.done.reused, 0)
+        self.assertEqual(second.done.reused, 3)
+        self.assertEqual(second.tokens, (8,))
+        self.assertNotEqual(first.done.boundary_nonce, second.done.boundary_nonce)
+        self.assertEqual(self.nonces, [first.done.boundary_nonce, second.done.boundary_nonce])
+        self.assertIs(self.owner.proc, self.root)
+        self.assertIsNone(self.root.poll())
+        self.spawn.assert_called_once()
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+        self.assertEqual(self.path.snapshot()["active_native_invocations"], 0)
+        self.assertTrue(self.owner.snapshot()["ready"])
+
+    def test_fence_ack_is_required_before_ticket_completion(self):
+        def ack(nonce):
+            self.assertEqual(self.path.snapshot()["in_flight"], 1)
+            self.assertEqual(self.path.snapshot()["active_native_invocations"], 1)
+            self.emit(f"MLR_FENCED {nonce}\n")
+        self.serve([("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n")], fence=ack)
+        outcome = self.run_request(self.admit())
+        self.assertIs(outcome.report.code, self.code.OK)
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+
+    def test_missing_fence_ack_retains_uncertainty(self):
+        self.serve([("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n")],
+                   fence=lambda nonce: None)
+        self.assert_uncertain_request(self.run_request(self.admit(), timeout=1.0))
+        self.assertIsNone(self.backend._scopes["engine"].reusable_boundary)
+
+    def test_wrong_fence_nonce_is_not_completion(self):
+        self.serve([("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n")],
+                   fence=lambda nonce: self.emit(f"MLR_FENCED {'0' * 32 if nonce != '0' * 32 else '1' * 32}\n"))
+        self.assert_uncertain_request(self.run_request(self.admit()))
+
+    def test_late_done_before_fence_ack_is_not_a_boundary(self):
+        def ack(nonce):
+            self.emit("DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n",
+                      f"MLR_FENCED {nonce}\n")
+        self.serve([("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n")], fence=ack)
+        self.assert_uncertain_request(self.run_request(self.admit()))
+
+    def test_stale_ack_from_previous_turn_fences_second_request(self):
+        def ack(nonce):
+            self.emit(f"MLR_FENCED {self.nonces[0]}\n")
+        self.serve([
+            ("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n"),
+            ("T 8\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n"),
+        ], fence=ack)
+        self.assertIs(self.run_request(self.admit("first")).report.code, self.code.OK)
+        self.assert_uncertain_request(self.run_request(self.admit("second")))
+        self.assertIsNone(self.backend._scopes["engine"].reusable_boundary)
+
+    def test_first_turn_cannot_claim_reused_prefix(self):
+        self.serve([("RESUME 1\n", "T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 1 0 0\n")])
+        self.assert_uncertain_request(self.run_request(self.admit()))
+        self.assertEqual(self.nonces, [])
+
+    def test_resume_and_done_reuse_must_agree(self):
+        self.serve([
+            ("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n"),
+            ("RESUME 1\n", "T 8\n", "DONE 1 3 1.0 2.0 stop 0 0 2 0 0\n"),
+        ])
+        self.assertIs(self.run_request(self.admit("first")).report.code, self.code.OK)
+        self.assert_uncertain_request(self.run_request(self.admit("second")))
+        self.assertEqual(len(self.nonces), 1)
+
+    def test_resume_after_telemetry_is_not_valid_prefix_evidence(self):
+        self.serve([
+            ("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n"),
+            ("STAT decode_tps=5.0\n", "RESUME 1\n", "T 8\n",
+             "DONE 1 3 1.0 2.0 stop 0 0 1 0 0\n"),
+        ])
+        self.assertIs(self.run_request(self.admit("first")).report.code, self.code.OK)
+        self.assert_uncertain_request(self.run_request(self.admit("second")))
+        self.assertEqual(len(self.nonces), 1)
+
+    def test_cancelled_turn_is_fenced_before_next_gen(self):
+        first = self.admit("first")
+        def stop():
+            self.emit("DONE 0 3 1.0 0.0 cancel 0 0 0 0 0\n")
+        self.serve([(), ("T 8\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n")], stop=stop)
+        normal_write = self.root.stdin.write.side_effect
+        def write(line):
+            result = normal_write(line)
+            if line.startswith("GEN ") and self.turns == 1:
+                self.assertIs(self.path.admission.cancel(first.attempt).code, self.code.PENDING)
+            return result
+        self.root.stdin.write.side_effect = write
+        cancelled = self.run_request(first)
+        self.assertIs(cancelled.report.code, self.code.OK)
+        self.assertTrue(cancelled.done.stop_flushed)
+        self.assertIsNotNone(cancelled.done.boundary_nonce)
+        second = self.run_request(self.admit("second"))
+        self.assertIs(second.report.code, self.code.OK)
+        self.assertEqual(second.tokens, (8,))
+        self.assertEqual([x.args[0].split()[0] for x in self.root.stdin.write.call_args_list],
+                         ["GEN", "STOP", "MLR_FENCE", "GEN", "MLR_FENCE"])
+
+    def test_stale_output_between_fenced_turns_prevents_gen(self):
+        self.serve([("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n")])
+        self.assertIs(self.run_request(self.admit("first")).report.code, self.code.OK)
+        self.owner._lines.put_nowait("T 99\n")
+        self.assert_uncertain_request(self.run_request(self.admit("second")))
+        self.assertEqual(self.turns, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

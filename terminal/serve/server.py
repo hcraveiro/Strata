@@ -1095,6 +1095,7 @@ class StrataEngine:
             words = owned_start.read_ready(self, self._update_info)
             self.max_context = self.known_ctx = int(words[1])
             self.can_stop = "stop" in words[2:]
+            self._mlr_fence_v1 = "mlr_fence_v1" in words[2:]
             self.can_hold = "hold" in words[2:]
             self.can_hold_batch = "holdb" in words[2:]
             self.gen = owned_start.generation

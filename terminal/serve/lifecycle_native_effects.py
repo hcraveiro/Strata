@@ -4,7 +4,7 @@ Inactive until explicitly composed with LifecycleTransitions. Constructor
 configuration and the independent resource probe are trusted internal inputs,
 not HTTP payloads. There is deliberately no default GPU/resource verifier.
 NativeProcessOwner still fences legacy inference and encoding. The explicit
-first-turn request method is not a live serving path.
+owned request method is not a live serving path.
 """
 
 from __future__ import annotations
@@ -52,6 +52,7 @@ class _Scope:
     job_scope_id: str | None = None
     teardown_verified: bool = False
     inference_used: bool = False
+    reusable_boundary: str | None = None
 
 
 class NativeEffectBackend:
@@ -130,7 +131,7 @@ class NativeEffectBackend:
             self._lock.release()
 
     def run_inference(self, coordinator, admitted, *, ids, max_new, timeout=600.0):
-        """Explicit first-turn token request; not yet a Service/HTTP backend."""
+        """Explicit owned token request; not yet a Service/HTTP backend."""
         from .lifecycle_native_request import _run_owned_request
 
         if coordinator is not self._coordinator or self._coordinator is None:

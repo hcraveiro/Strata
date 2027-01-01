@@ -22,6 +22,7 @@
 
 #include "q4_dflash2_bw.hpp"
 #include "q4_engine.hpp"
+#include "q4_mlr_fence.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
 
@@ -367,7 +368,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
           df2_dev ? "dflash2" : (cfg.mtp ? "mtp" : "off"),
           cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
-    proto("READY %d stop", max_ctx);
+    proto("READY %d stop mlr_fence_v1", max_ctx);
 
     LineInput in;
     in.start();
@@ -388,6 +389,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        if (handle_mlr_fence(line, in.stop, [](const std::string& response) {
+                proto("%s", response.c_str());
+            })) continue;
         GenReq q;
         std::string perr;
         if (!parse_gen(line, q, perr)) {

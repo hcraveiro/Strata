@@ -223,6 +223,12 @@ class TestWinJob(unittest.TestCase):
         self.assertEqual(vision.job.snapshot().root_exit_code, 0)
 
     def test_native_request_uses_owned_resident_pipe_without_process_exit(self):
+        self._exercise_native_request_pipe(reusable=False)
+
+    def test_native_reusable_boundary_preserves_resident_pipe(self):
+        self._exercise_native_request_pipe(reusable=True)
+
+    def _exercise_native_request_pipe(self, *, reusable):
         from serve import lifeline, server
         from serve.lifecycle import Limits, ResultCode, ResourceState
         from serve.lifecycle_evidence import (OwnershipObservation, ProcessObservation,
@@ -242,6 +248,22 @@ class TestWinJob(unittest.TestCase):
             "print('DONE 1 3 1.0 2.0 stop 0 0 0 0 0', flush=True)\n"
             "sys.exit(0 if sys.stdin.readline() == 'QUIT\\n' else 3)\n"
         )
+
+        if reusable:
+            script = (
+                "import sys\n"
+                "print('INFO engine=strata-q4-lite-serve-0', flush=True)\n"
+                "print('READY 4096 stop mlr_fence_v1', flush=True)\n"
+                "for i, command in enumerate(('GEN 8 1,2,3', 'GEN 8 1,2,3,7,9')):\n"
+                "    if sys.stdin.readline().rstrip('\\n') != command: sys.exit(2)\n"
+                "    if i: print('RESUME 3', flush=True)\n"
+                "    print('T ' + str(7+i), flush=True)\n"
+                "    print(f'DONE 1 {3+2*i} 1.0 2.0 stop 0 0 {3*i} 0 0', flush=True)\n"
+                "    fence = sys.stdin.readline().split()\n"
+                "    if len(fence) != 2 or fence[0] != 'MLR_FENCE': sys.exit(4)\n"
+                "    print('MLR_FENCED ' + fence[1], flush=True)\n"
+                "sys.exit(0 if sys.stdin.readline() == 'QUIT\\n' else 3)\n"
+            )
 
         def spawn(what, argv, *, role, **kw):
             self.assertEqual(role, "engine")
@@ -285,6 +307,20 @@ class TestWinJob(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertEqual(result.tokens, (7,))
         self.assertEqual(result.done.admitted, admitted)
+        if reusable:
+            self.assertIsNotNone(result.done.boundary_nonce)
+            second = path.admission.submit("pipe-second", 1, time.monotonic() + 15).admitted
+            self.assertIsNotNone(second)
+            next_result = backend.run_inference(path._coordinator, second,
+                                                ids=(1, 2, 3, 7, 9), max_new=8, timeout=10)
+            self.assertIs(next_result.report.code, ResultCode.OK)
+            self.assertIsNone(next_result.error)
+            self.assertEqual(next_result.tokens, (8,))
+            self.assertEqual(next_result.done.reused, 3)
+            self.assertNotEqual(next_result.done.boundary_nonce, result.done.boundary_nonce)
+            self.assertIs(owner.proc, root)
+        else:
+            self.assertIsNone(result.done.boundary_nonce)
         self.assertIsNone(root.poll())
         self.assertTrue(owner.snapshot()["ready"])
         self.assertIs(path.snapshot()["resource"], ResourceState.OWNED)

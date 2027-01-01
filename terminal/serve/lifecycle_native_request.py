@@ -2,9 +2,9 @@
 
 The existing native owner supplies the real resident process, captured pipes,
 and pump. No new process or legacy generate path is used. The reviewed wire
-dialect has untagged DONE; only the first GEN on each fresh owned generation
-is supported here. Reusable channels need an independently qualified request
-boundary. The executable/configuration remain trusted internal inputs.
+dialect has untagged DONE. Engines advertising mlr_fence_v1 must acknowledge
+a unique barrier on the serial command loop after DONE before reuse. Older
+engines remain first-turn-only. Executable/configuration are trusted inputs.
 
 A valid DONE is request-terminal evidence for this subset, not process exit or
 GPU release. No Service or HTTP path selects this backend yet.
@@ -17,6 +17,7 @@ import math
 import queue
 import threading
 import time
+import uuid
 
 from .lifecycle import Result, ResultCode
 from .lifecycle_adapter import AdmittedAttempt
@@ -35,6 +36,8 @@ class NativeDone:
     prompt_tokens: int
     finish: str
     stop_flushed: bool
+    reused: int = 0
+    boundary_nonce: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +64,10 @@ class _OwnedRequest:
         self.lines = self.owner._lines
         self.reader = self.owner._reader
         self.tokens = []
+        self.resume = 0
+        self.saw_progress = False
+        self.fence_capable = getattr(self.engine, "_mlr_fence_v1", False) is True
+        self.previous_boundary = scope.reusable_boundary
         self.writer = None
         self.stop_flushed = False
         self.cancelled = False
@@ -107,7 +114,7 @@ class _OwnedRequest:
             try:
                 self._check()
                 if gen and not self.lines.empty():
-                    raise NativeRequestUncertain("output before first GEN")
+                    raise NativeRequestUncertain("output before GEN")
                 offset = 0
                 while offset < len(command):
                     self._check()
@@ -153,10 +160,19 @@ class _OwnedRequest:
 
     def _telemetry(self, fields):
         kind = fields[0]
-        if kind == "PP":
+        if kind != "RESUME":
+            self.saw_progress = True
+        if kind == "RESUME":
+            if (not self.fence_capable or self.previous_boundary is None
+                    or self.resume or self.saw_progress or self.tokens or len(fields) != 2):
+                raise NativeRequestUncertain("unexpected native RESUME")
+            self.resume = self._uint(fields[1])
+            if not 0 < self.resume < len(self.ids):
+                raise NativeRequestUncertain("invalid native RESUME")
+        elif kind == "PP":
             # Q4-Lite emits PP done total ms tok/s.
             if (len(fields) != 5 or self._uint(fields[2]) != len(self.ids)
-                    or self._uint(fields[1]) > len(self.ids)):
+                    or not self.resume <= self._uint(fields[1]) <= len(self.ids)):
                 raise NativeRequestUncertain("invalid native progress")
             self._number(fields[3])
             self._number(fields[4])
@@ -182,8 +198,7 @@ class _OwnedRequest:
                 if not sep or self._uint(accepted) > self._uint(offered):
                     raise NativeRequestUncertain("invalid native depth telemetry")
         else:
-            # Fresh first turn cannot have a reused prefix/RESUME. Unknown
-            # dialect, malformed line, ERR or EOF is never a terminal receipt.
+            # Unknown dialect, malformed line, ERR or EOF is never a terminal receipt.
             raise NativeRequestUncertain("unsupported native protocol line")
 
     def _done(self, line, fields):
@@ -200,7 +215,7 @@ class _OwnedRequest:
                 or (finish == "length" and generated != self.max_new)
                 or (finish == "stop" and generated == 0)
                 or (finish == "cancel" and not self.stop_flushed)
-                or accepted > offered or accepted > generated or reused != 0 or hits > lookups):
+                or accepted > offered or accepted > generated or reused != self.resume or hits > lookups):
             raise NativeRequestUncertain("inconsistent native DONE")
         self.engine._parse_done(line)
         last = self.engine.last
@@ -210,13 +225,31 @@ class _OwnedRequest:
         self._check()
         if not self.lines.empty():
             raise NativeRequestUncertain("extra output after native DONE")
+        nonce = self._fence() if self.fence_capable else None
         return NativeDone(self.admitted, self.scope_id, self.job_scope_id,
-                          generated, prompt, finish, self.stop_flushed)
+                          generated, prompt, finish, self.stop_flushed, reused, nonce)
+
+    def _fence(self):
+        # The trusted Q4-Lite main command loop handles this only after GEN
+        # returns. Input STOPs sent before the fence have already been read.
+        # No STOP is sent after DONE, including while awaiting this receipt.
+        nonce = uuid.uuid4().hex
+        self._write(f"MLR_FENCE {nonce}\n")
+        while True:
+            self._check()
+            try:
+                line = self.lines.get(timeout=min(0.05, self._remaining()))
+            except queue.Empty:
+                continue
+            self._check()
+            if line != f"MLR_FENCED {nonce}\n" or not self.lines.empty():
+                raise NativeRequestUncertain("invalid native fence receipt")
+            return nonce
 
     def run(self):
         self._check()
         if not self.lines.empty():
-            raise NativeRequestUncertain("stale output before first GEN")
+            raise NativeRequestUncertain("stale output before GEN")
         self.engine.last = {}
         # Explicit greedy text only. Never use legacy generation/control.
         self._write(f"GEN {self.max_new} {','.join(map(str, self.ids))}\n", gen=True)
@@ -298,7 +331,9 @@ def _run_owned_request(backend, coordinator, admitted, *, ids, max_new, timeout)
                 if (a.ticket_id, a.execution_id) in coordinator.pending_cancellations():
                     physical, cancelled = True, True
                     error = "cancelled before GEN"
-                elif (scope.inference_used or engine.info.get("engine") != "strata-q4-lite-serve-0"
+                elif ((scope.inference_used and
+                       (scope.reusable_boundary is None or getattr(engine, "_mlr_fence_v1", False) is not True))
+                      or engine.info.get("engine") != "strata-q4-lite-serve-0"
                       or not engine.can_stop or engine.batch or engine.dsv41_multi
                       or len(ids) + max_new >= engine.max_context):
                     # The exact claim is ours and no GEN was sent for it.
@@ -308,6 +343,7 @@ def _run_owned_request(backend, coordinator, admitted, *, ids, max_new, timeout)
                     scope.inference_used = True
                     exchange = _OwnedRequest(coordinator, scope, admitted, ids, max_new,
                                              claim.invocation_deadline, timeout)
+                    scope.reusable_boundary = None
                     receipt = exchange.run()
                     if not backend._same_scope(scope):
                         raise NativeRequestUncertain("native job scope changed before completion")
@@ -326,6 +362,8 @@ def _run_owned_request(backend, coordinator, admitted, *, ids, max_new, timeout)
                 raise
         report = complete(physical=physical, success=receipt is not None and not cancelled,
                           uncertain=not physical, cancelled=physical and cancelled)
+        if physical and receipt is not None and report.code is ResultCode.OK:
+            scope.reusable_boundary = receipt.boundary_nonce
         return NativeRequestOutcome(admitted, tuple(exchange.tokens) if exchange else (),
                                     receipt, report, error)
     finally:
