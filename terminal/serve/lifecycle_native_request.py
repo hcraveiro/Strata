@@ -200,7 +200,7 @@ class _OwnedRequest:
                 or (finish == "length" and generated != self.max_new)
                 or (finish == "stop" and generated == 0)
                 or (finish == "cancel" and not self.stop_flushed)
-                or accepted > offered or reused != 0 or hits > lookups):
+                or accepted > offered or accepted > generated or reused != 0 or hits > lookups):
             raise NativeRequestUncertain("inconsistent native DONE")
         self.engine._parse_done(line)
         last = self.engine.last

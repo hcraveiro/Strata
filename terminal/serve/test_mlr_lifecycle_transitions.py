@@ -1705,6 +1705,11 @@ class NativeRequestDispatchTests(unittest.TestCase):
         self.assert_uncertain_request(self.run_request(self.admit()))
         self.root.stdin.write.assert_called_once()
 
+    def test_native_done_rejects_speculative_accepts_above_generated(self):
+        self.write_replies(("T 7\n", "DONE 1 3 1.0 2.0 stop 2 3 0 0 0\n"))
+        self.assert_uncertain_request(self.run_request(self.admit()))
+        self.root.stdin.write.assert_called_once()
+
     def test_native_done_with_buffered_extra_output_is_uncertain(self):
         def write(line):
             for reply in ("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n",
@@ -1763,6 +1768,12 @@ class NativeRequestDispatchTests(unittest.TestCase):
             recovery_owner = self.path.begin_recovery()
             with self.assertRaisesRegex(RuntimeError, "native inference invocations"):
                 self.path.seal_recovery(recovery_owner)
+            from .lifecycle import Effect
+            with self.assertRaisesRegex(RuntimeError, "caller must be drained"):
+                self.backend.dispatch(self.path._coordinator,
+                                      Effect("teardown", "blocked", self.owner.generation,
+                                             resource="engine"), object())
+            self.owner.job.terminate_and_wait.assert_not_called()
             self.assertFalse(self.backend.drain_request_caller(self.path._coordinator))
         finally:
             release.set()

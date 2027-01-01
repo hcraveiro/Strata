@@ -119,6 +119,8 @@ class NativeEffectBackend:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("native effect backend already owned")
         try:
+            if self._request_caller is not None:
+                raise RuntimeError("native request caller must be drained before lifecycle effects")
             if not coordinator.claim_effect_dispatch(effect, invocation=invocation):
                 raise RuntimeError("exact native effect dispatch refused")
             if effect.kind == "spawn":
