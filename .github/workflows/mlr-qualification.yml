@@ -13,8 +13,8 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: '627b5ca5559da792aecbb12b8af8deb2cb22a2c3'
-  EXPECTED_MLR_TESTS: '324'
+  SOURCE_SHA: '6aaa817c03cf1a5a84e6c9ff83990df9a6ba6b61'
+  EXPECTED_MLR_TESTS: '339'
 
 jobs:
   linux:
@@ -394,6 +394,7 @@ jobs:
           required = {
               "test_private_lifeline_job_reaps_descendants_without_touching_other_scope": "Required private Windows job test",
               "test_native_constructors_use_private_jobs_and_owned_pumps": "Required native constructor ownership test",
+              "test_native_request_uses_owned_resident_pipe_without_process_exit": "Required resident native request pipe test",
           }
           report = ET.parse(sys.argv[1])
           for name, label in required.items():
