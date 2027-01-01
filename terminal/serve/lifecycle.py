@@ -263,6 +263,7 @@ class LifecycleCoordinator:
         self._unmanaged_grant_issued = False
         self._invocations: dict[object, Effect] = {}
         self._invocation_grants: set[object] = set()
+        self._invocation_dispatches: set[object] = set()
         self._recovery_owner: object | None = None
         self._recovery_seal: object | None = None
         if residency is Residency.UNKNOWN:
@@ -369,10 +370,30 @@ class LifecycleCoordinator:
             self._invocations[token] = effect
             return token
 
+    def claim_effect_dispatch(self, effect: Effect, *, invocation: object) -> bool:
+        """Consume the exact committed invocation at the native backend boundary.
+
+        This does not issue a new lifecycle grant or prove physical start.
+        Refuse stale/unstarted invocations, including a timed-out operation.
+        Existing offline backends retain their original dispatch contract.
+        """
+        with self._lock:
+            op = self.operation
+            if (not self._physical_evidence_required or type(effect) is not Effect
+                    or not self._invocation_allowed_locked(effect, invocation, committed=True)
+                    or invocation in self._invocation_dispatches or op is None
+                    or self._physical_unknown_locked()
+                    or self._validate_effect(op, effect, kind=effect.kind, resource=effect.resource)
+                    or op.effect_phases.get(effect.resource or effect.kind) is not EffectPhase.DISPATCH_COMMITTED):
+                return False
+            self._invocation_dispatches.add(invocation)
+            return True
+
     def end_effect_invocation(self, token: object) -> None:
         """Release caller accounting, not resource ownership or physical proof."""
         with self._lock:
             effect = self._invocations.pop(token)
+            self._invocation_dispatches.discard(token)
             if token in self._invocation_grants:
                 self._invocation_grants.remove(token)
                 # If reporting failed or an interruption escaped the executor,
@@ -1459,6 +1480,7 @@ class LifecycleCoordinator:
         assert len(self._unresolved_effects) <= self.limits.max_operation_receipts
         assert len(self._invocations) <= self.limits.max_operation_receipts + 2
         assert self._invocation_grants.issubset(self._invocations)
+        assert self._invocation_dispatches.issubset(self._invocation_grants)
         assert not (self._managed_dispatch and self._unmanaged_grant_issued)
         assert not self._physical_evidence_required or self._managed_dispatch
         assert set(self._physical_scopes).issubset({"engine", "vision"})

@@ -1,9 +1,10 @@
-"""Inactive end-to-end lifecycle path; no Service or Control wiring.
+"""Explicit lifecycle path; no live Service or Control wiring.
 
 The caller drives explicit transitions and consumes returned reservations.
 An optional explicitly owned driver dispatches returned batches; neither the
 path nor the driver retries, runs a deadline timer, or verifies physical state.
-The injected backend and recovery evidence remain trusted offline inputs.
+The injected backend and recovery evidence remain trusted inputs. The optional
+native ownership backend requires an explicit independent resource probe.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from .lifecycle import Effect, Fence, Limits, Result, TerminalTicketEvidence
     from .lifecycle_evidence import EffectEvidence, RecoveryEvidence
     from .lifecycle_executor import DispatchReport
+    from .lifecycle_native_effects import NativeEffectBackend
 
 
 class Transition(Enum):
@@ -82,10 +84,10 @@ def _dispatch_reserved(result: Result, execute: Callable[[Effect], DispatchRepor
 
 
 class LifecycleTransitions:
-    """Compose the existing strict coordinator, adapter and executor offline."""
+    """Compose the existing strict coordinator, adapter and explicit executor."""
 
     def __init__(self, *, limits: Limits, clock: Callable[[], float],
-                 backend: Callable[[Effect], EffectEvidence]) -> None:
+                 backend: Callable[[Effect], EffectEvidence] | NativeEffectBackend) -> None:
         from .lifecycle import LifecycleCoordinator
         from .lifecycle_adapter import LifecycleAdapter
         from .lifecycle_executor import EffectExecutor

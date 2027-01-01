@@ -1,7 +1,9 @@
-"""Inactive synchronous effect-dispatch contract; no native backend is wired.
+"""Explicit synchronous effect-dispatch contract; no production wiring.
 
 The coordinator owns the one-shot commitment. An injected offline backend
-reports physical evidence for exactly one reservation. No result or exception
+reports physical evidence for exactly one reservation. The optional native
+backend consumes the original committed invocation before touching its owners.
+No result or exception
 is interpreted as proof of resource release. The shared coordinator accounts for each caller before authorization through
 return. The recovery gate drains callers, not native processes; external
 physical evidence is still mandatory.
@@ -16,6 +18,7 @@ from .lifecycle_evidence import EffectEvidence, classify_effect
 
 if TYPE_CHECKING:
     from .lifecycle import Effect, LifecycleCoordinator, Result
+    from .lifecycle_native_effects import NativeEffectBackend
 
 
 @dataclass(frozen=True)
@@ -43,8 +46,12 @@ class EffectExecutor:
     """
 
     def __init__(self, coordinator: LifecycleCoordinator,
-                 backend: Callable[[Effect], PhysicalOutcome | EffectEvidence]) -> None:
-        if not callable(backend):
+                 backend: Callable[[Effect], PhysicalOutcome | EffectEvidence] | NativeEffectBackend) -> None:
+        from .lifecycle_native_effects import NativeEffectBackend
+        self._native = type(backend) is NativeEffectBackend
+        if self._native:
+            backend.bind(coordinator)
+        elif not callable(backend):
             raise TypeError("an explicit effect backend is required")
         self._coordinator = coordinator
         self._backend = backend
@@ -107,7 +114,8 @@ class EffectExecutor:
             return DispatchReport(grant, start, c.report_effect_uncertain(effect))
 
         try:
-            outcome = self._backend(effect)
+            outcome = (self._backend.dispatch(c, effect, token) if self._native
+                       else self._backend(effect))
             if isinstance(outcome, EffectEvidence):
                 flags = classify_effect(effect, outcome)
                 if flags is None:

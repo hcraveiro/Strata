@@ -1017,11 +1017,13 @@ class NativeConstructorOwnershipTests(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def job(self, role):
-        job = SimpleNamespace(role=role, root=None, closed=False)
+        job = SimpleNamespace(role=role, root=None, closed=False,
+                              scope_id=f"job-{len(self.jobs) + 1}")
         def snapshot():
             root = job.root
             code = root.poll() if root is not None else None
-            return SimpleNamespace(role=role, root_pid=root.pid if root is not None else None,
+            return SimpleNamespace(role=role, scope_id=job.scope_id,
+                                   root_pid=root.pid if root is not None else None,
                                    root_exit_code=code, assigned=root is not None,
                                    resumed=root is not None, closed=job.closed,
                                    active_processes=None if job.closed else int(root is not None and code is None))
@@ -1283,6 +1285,283 @@ class NativeConstructorOwnershipTests(unittest.TestCase):
         owner.job.close.assert_called_once()
         owner.job.terminate_and_wait.assert_called_once()
         self.assert_clean(owner)
+
+
+class NativeEffectBindingTests(unittest.TestCase):
+    # Reuse actual constructor paths and existing portable Win32/process
+    # stubs. The resource probe is explicitly simulated, never GPU evidence.
+    job = NativeConstructorOwnershipTests.job
+    popen = NativeConstructorOwnershipTests.popen
+    scope = StrictTransitionTests.scope
+    recovery_evidence = StrictTransitionTests.recovery_evidence
+    recover = StrictTransitionTests.recover
+    unlocked = StrictTransitionTests.unlocked
+
+    def setUp(self):
+        from .lifecycle import Limits, ResultCode, ResourceState
+        from .lifecycle_evidence import OwnershipObservation, ProcessObservation, ScopeObservation
+        NativeConstructorOwnershipTests.setUp(self)
+        self.limits, self.code, self.resource = Limits(4, 20), ResultCode, ResourceState
+        self.ownership, self.process, self.observation = OwnershipObservation, ProcessObservation, ScopeObservation
+        self.now = 10.0
+        self.probe = Mock(side_effect=self.observe)
+
+    def make_path(self, *, vision=False):
+        from .lifecycle_native_effects import NativeEffectBackend
+        config = dict(exe="vision-fixture.exe", model="model.gguf",
+                      mmproj="mmproj.gguf", max_tokens=300) if vision else None
+        self.backend = NativeEffectBackend(engine_args=("strata-fixture.exe", ["--max-context", "4096"]),
+                                           vision=config, probe=self.probe,
+                                           startup_timeout=10.0, cleanup_timeout=5.0)
+        self.path = LifecycleTransitions(limits=self.limits, clock=lambda: self.now, backend=self.backend)
+        self.addCleanup(self.clean_fixture_owners)
+        self.unlocked()
+
+    def clean_fixture_owners(self):
+        # Test-only disposal of the simulated processes. This is not a
+        # production recovery authority or a coordinator completion receipt.
+        for scope in reversed(tuple(self.backend._scopes.values())):
+            if scope.owner is not None:
+                scope.owner.close(graceful=False)
+
+    def observe(self, target, **changes):
+        from .lifecycle_native_effects import NativeProbeResult
+        ready = target.processes is self.process.READY
+        observation = self.observation(target.resource, target.scope_identity, target.processes,
+                                       self.ownership.OWNED if ready else self.ownership.RELEASED, True)
+        return NativeProbeResult(target, replace(observation, **changes))
+
+    def load(self):
+        result = self.path.transition(Transition.LOAD)
+        self.assertIs(result.code, self.code.PENDING)
+        dispatch = self.path.dispatch(result)
+        self.assertEqual(len(dispatch.reports), 1)
+        self.assertIs(dispatch.reports[0].completion.code, self.code.OK)
+        return result
+
+    def assert_unknown(self):
+        self.assertIs(self.path.snapshot()["resource"], self.resource.UNKNOWN)
+        self.assertEqual(self.path.snapshot()["active_invocations"], 0)
+        self.assertIs(self.path.transition(Transition.LOAD).code, self.code.REFUSED)
+
+    def test_exact_effect_load_unload_reload_uses_actual_owned_constructors(self):
+        self.make_path(vision=True)
+        first = self.load()
+        generation = first.effects[0].generation
+        original = dict(self.backend._scopes)
+        self.assertEqual(self.spawn.call_count, 2)
+        for scope in original.values():
+            self.assertEqual(scope.generation, generation)
+            self.assertTrue(scope.owner.snapshot()["ready"])
+        self.assertNotEqual(original["engine"].job_scope_id, original["vision"].job_scope_id)
+        unload = self.path.transition(Transition.UNLOAD)
+        reports = self.path.dispatch(unload).reports
+        self.assertEqual([r.completion.code for r in reports], [self.code.PENDING, self.code.OK])
+        self.assertEqual(self.path.snapshot()["engine_generation"], generation + 1)
+        for scope in original.values():
+            self.assertTrue(scope.teardown_verified)
+            self.assertTrue(scope.owner.snapshot()["closed"])
+        checks = [call.args[0] for call in self.probe.call_args_list]
+        self.assertEqual([c.processes for c in checks],
+                         [self.process.READY, self.process.READY,
+                          self.process.TERMINATED, self.process.TERMINATED])
+        self.assertEqual(checks[0].scope_identity, checks[2].scope_identity)
+        self.assertEqual(checks[1].scope_identity, checks[3].scope_identity)
+        self.assertEqual(checks[0].job_scope_id, checks[2].job_scope_id)
+        self.assertEqual(checks[1].job_scope_id, checks[3].job_scope_id)
+        second = self.load()
+        self.assertEqual(second.effects[0].generation, generation + 1)
+        self.assertEqual(self.spawn.call_count, 4)
+        self.assertIsNot(self.backend._scopes["engine"].owner, original["engine"].owner)
+        self.assertNotEqual(self.backend._scopes["engine"].identity, original["engine"].identity)
+        self.orphans.assert_not_called()
+
+    def test_absent_vision_requires_matching_never_created_evidence(self):
+        self.make_path()
+        self.load()
+        self.assertIsNone(self.backend._scopes["vision"].owner)
+        self.assertEqual(self.spawn.call_count, 1)
+        unload = self.path.dispatch(self.path.transition(Transition.UNLOAD))
+        self.assertIs(unload.reports[-1].completion.code, self.code.OK)
+        checks = [call.args[0] for call in self.probe.call_args_list if call.args[0].resource == "vision"]
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(checks[0].scope_identity, checks[1].scope_identity)
+        self.assertTrue(all(c.processes is self.process.NEVER_CREATED and c.job_scope_id is None
+                            and c.root_pid is None for c in checks))
+
+    def test_direct_or_foreign_invocation_cannot_start_native_scope(self):
+        self.make_path()
+        result = self.path.transition(Transition.LOAD)
+        effect = result.effects[0]
+        coordinator = self.path._coordinator
+        with self.assertRaisesRegex(RuntimeError, "coordinator mismatch"):
+            self.backend.dispatch(object(), effect, object())
+        with self.assertRaisesRegex(RuntimeError, "dispatch refused"):
+            self.backend.dispatch(coordinator, effect, object())
+        token = coordinator.begin_effect_invocation(effect)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "dispatch refused"):
+                self.backend.dispatch(coordinator, effect, token)
+        finally:
+            coordinator.end_effect_invocation(token)
+        self.spawn.assert_not_called()
+        self.make_job.assert_not_called()
+        self.assertIs(self.path.dispatch(result).reports[0].completion.code, self.code.OK)
+        self.spawn.assert_called_once()
+
+    def test_dispatch_claim_requires_started_phase_and_is_one_use(self):
+        self.make_path()
+        effect = self.path.transition(Transition.LOAD).effects[0]
+        c = self.path._coordinator
+        token = c.begin_effect_invocation(effect)
+        try:
+            self.assertIs(c.authorize_spawn(effect, invocation=token).code, self.code.PENDING)
+            self.assertFalse(c.claim_effect_dispatch(effect, invocation=token))
+            self.assertIs(c.spawn_started(effect, invocation=token).code, self.code.PENDING)
+            wrong = replace(effect, generation=effect.generation + 1)
+            self.assertFalse(c.claim_effect_dispatch(wrong, invocation=token))
+            self.assertTrue(c.claim_effect_dispatch(effect, invocation=token))
+            self.assertFalse(c.claim_effect_dispatch(effect, invocation=token))
+            with self.assertRaisesRegex(RuntimeError, "dispatch refused"):
+                self.backend.dispatch(c, effect, token)
+        finally:
+            c.end_effect_invocation(token)
+        self.spawn.assert_not_called()
+        self.assert_unknown()
+
+    def test_timed_out_committed_effect_cannot_enter_native_backend(self):
+        self.make_path()
+        effect = self.path.transition(Transition.LOAD).effects[0]
+        c = self.path._coordinator
+        token = c.begin_effect_invocation(effect)
+        try:
+            self.assertIs(c.authorize_spawn(effect, invocation=token).code, self.code.PENDING)
+            self.assertIs(c.spawn_started(effect, invocation=token).code, self.code.PENDING)
+            self.assertIs(self.path.timeout(effect.operation_id).code, self.code.UNCERTAIN)
+            with self.assertRaisesRegex(RuntimeError, "dispatch refused"):
+                self.backend.dispatch(c, effect, token)
+        finally:
+            c.end_effect_invocation(token)
+        self.spawn.assert_not_called()
+        self.assert_unknown()
+
+    def test_native_backend_cannot_bind_another_coordinator(self):
+        self.make_path()
+        with self.assertRaisesRegex(RuntimeError, "already bound"):
+            LifecycleTransitions(limits=self.limits, clock=lambda: self.now, backend=self.backend)
+        self.spawn.assert_not_called()
+
+    def test_wrong_probe_scope_never_certifies_spawn_or_replays(self):
+        self.make_path()
+        self.probe.side_effect = lambda target: self.observe(target, scope_identity="foreign")
+        reservation = self.path.transition(Transition.LOAD)
+        outcome = self.path.dispatch(reservation)
+        self.assertIs(outcome.reports[0].completion.code, self.code.UNCERTAIN)
+        self.assert_unknown()
+        self.assertTrue(self.backend._scopes["engine"].owner.snapshot()["ready"])
+        self.assertFalse(self.path.dispatch(reservation).reports[0].dispatched)
+        self.spawn.assert_called_once()
+
+    def test_incomplete_absent_vision_observation_fences_load(self):
+        self.make_path()
+        def incomplete(target):
+            return self.observe(target, complete_scope=False) if target.resource == "vision" else self.observe(target)
+        self.probe.side_effect = incomplete
+        outcome = self.path.dispatch(self.path.transition(Transition.LOAD))
+        self.assertIs(outcome.reports[0].completion.code, self.code.UNCERTAIN)
+        self.assert_unknown()
+        self.assertEqual(self.probe.call_count, 2)
+
+    def test_teardown_process_exit_without_resource_evidence_is_uncertain(self):
+        self.make_path(vision=True)
+        self.load()
+        original = self.backend._scopes
+        generation = self.path.snapshot()["engine_generation"]
+        self.probe.side_effect = lambda target: self.observe(target, ownership=self.ownership.UNKNOWN)
+        result = self.path.dispatch(self.path.transition(Transition.UNLOAD))
+        self.assertIs(result.reports[0].completion.code, self.code.UNCERTAIN)
+        self.assertEqual(len(result.unattempted), 1)
+        self.assertTrue(original["engine"].owner.snapshot()["closed"])
+        self.assertFalse(original["engine"].teardown_verified)
+        self.assertTrue(original["vision"].owner.snapshot()["ready"])
+        self.assertEqual(self.path.snapshot()["engine_generation"], generation)
+        self.assert_unknown()
+
+    def test_stale_absent_vision_probe_cannot_certify_new_effect(self):
+        self.make_path()
+        self.load()
+        old_target = self.probe.call_args_list[-1].args[0]
+        self.assertEqual(old_target.resource, "vision")
+        stale = self.observe(old_target)
+        def replay(target):
+            return stale if target.resource == "vision" else self.observe(target)
+        self.probe.side_effect = replay
+        generation = self.path.snapshot()["engine_generation"]
+        result = self.path.dispatch(self.path.transition(Transition.UNLOAD))
+        self.assertEqual([r.completion.code for r in result.reports],
+                         [self.code.PENDING, self.code.UNCERTAIN])
+        self.assertEqual(self.path.snapshot()["engine_generation"], generation)
+        self.assertFalse(self.backend._scopes["vision"].teardown_verified)
+        self.assert_unknown()
+
+    def test_teardown_rejects_replaced_job_before_targeting_it(self):
+        self.make_path()
+        self.load()
+        scope = self.backend._scopes["engine"]
+        successor = Mock()
+        original = scope.owner.job
+        scope.owner.job = successor
+        try:
+            with self.assertRaisesRegex(RuntimeError, "teardown identity mismatch"):
+                self.path.dispatch(self.path.transition(Transition.UNLOAD))
+            successor.terminate_and_wait.assert_not_called()
+            successor.close.assert_not_called()
+        finally:
+            scope.owner.job = original
+        self.assert_unknown()
+
+    def test_second_constructor_failure_retains_both_scopes_without_release(self):
+        self.make_path(vision=True)
+        def fail_vision(root):
+            if self.jobs[-1].role == "vision":
+                raise OSError("second constructor failed")
+            return root
+        self.after_spawn = fail_vision
+        with self.assertRaisesRegex(OSError, "second constructor failed"):
+            self.path.dispatch(self.path.transition(Transition.LOAD))
+        self.assertEqual(self.spawn.call_count, 2)
+        self.probe.assert_not_called()
+        for scope in self.backend._scopes.values():
+            self.assertIsNotNone(scope.owner)
+            self.assertTrue(scope.owner.snapshot()["closed"])
+            self.assertFalse(scope.teardown_verified)
+        self.assert_unknown()
+
+    def test_late_resource_probe_cannot_clear_timed_out_operation(self):
+        self.make_path()
+        reservation = self.path.transition(Transition.LOAD)
+        def late(target):
+            if target.resource == "engine":
+                self.assertIs(self.path.timeout(reservation.operation_id).code, self.code.UNCERTAIN)
+            return self.observe(target)
+        self.probe.side_effect = late
+        outcome = self.path.dispatch(reservation)
+        self.assertIsNot(outcome.reports[0].completion.code, self.code.OK)
+        self.assert_unknown()
+        self.spawn.assert_called_once()
+
+    def test_engine_identity_is_rechecked_after_vision_probe(self):
+        self.make_path(vision=True)
+        def replace_engine(target):
+            if target.resource == "vision":
+                scope = self.backend._scopes["engine"]
+                scope.owner.resource.proc = SimpleNamespace(poll=Mock(return_value=None))
+            return self.observe(target)
+        self.probe.side_effect = replace_engine
+        outcome = self.path.dispatch(self.path.transition(Transition.LOAD))
+        self.assertIs(outcome.reports[0].completion.code, self.code.UNCERTAIN)
+        self.assert_unknown()
+        self.assertEqual(self.spawn.call_count, 2)
 
 
 if __name__ == "__main__":
