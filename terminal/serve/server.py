@@ -2642,6 +2642,8 @@ class StrataEngine:
         with a much shorter prompt (#656: `BYIELD <slot>`; the part read waits in a slot and the read goes on after).
         A consumer that stops early leaves the engine in step: the solo request is STOPped and read to its DONE, an
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned engine inference is not enabled")
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         born = self.gen                                 # the engine process this request is sent to
@@ -3330,6 +3332,8 @@ class StrataEngine:
         Every request has an `rid` in its GEN/GENI line; the engine tags its lines with it (T/PP/DONE/ERR <rid> ...),
         `_pump` routes them to the slot queue that owns the rid, and `STOP <rid>` ends only this request.  The server's
         slots cap how many requests run and feed /metrics; the engine itself picks the conversation for each prompt."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned engine inference is not enabled")
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
@@ -3549,6 +3553,8 @@ class StrataEngine:
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
+        if getattr(self, "_owned_start", None) is not None:
+            raise RuntimeError("owned engine inference is not enabled")
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)

@@ -1107,6 +1107,8 @@ class NativeConstructorOwnershipTests(unittest.TestCase):
         self.assertEqual(engine.info["engine"], "fixture")
         self.assertTrue(owner.snapshot()["ready"])
         self.assertFalse(engine.alive())
+        with self.assertRaisesRegex(self.native.NativeStartError, "READY channel is one-use"):
+            owner.read_ready(engine)
         self.spawn.assert_called_once()
         self.orphans.assert_not_called()
         owner.close()
@@ -1137,8 +1139,11 @@ class NativeConstructorOwnershipTests(unittest.TestCase):
     def test_no_legacy_engine_execution_restart_or_close(self):
         owner = self.owner()
         engine = self.engine(owner)
-        with self.assertRaises(self.server.EngineDied):
-            next(engine.generate([1], 1, {}, threading.Event()))
+        engine.ended = False
+        for generate in (engine.generate, engine.generate_batched, engine.generate_dsv41_multi):
+            with self.subTest(generate=generate.__name__):
+                with self.assertRaisesRegex(RuntimeError, "owned engine inference"):
+                    next(generate([1], 1, {}, threading.Event()))
         with self.assertRaisesRegex(RuntimeError, "lifecycle effect"):
             engine.restart()
         with self.assertRaisesRegex(RuntimeError, "reinitialized"):
@@ -1230,6 +1235,35 @@ class NativeConstructorOwnershipTests(unittest.TestCase):
         owner = self.owner()
         with self.assertRaisesRegex(self.native.NativeStartError, "binding mismatch"):
             self.server.StrataEngine("strata-fixture.exe", [], owned_start=owner)
+        self.spawn.assert_not_called()
+        self.make_job.assert_not_called()
+
+    def test_closed_owner_cannot_launch_after_constructor_failure(self):
+        owner = self.owner()
+        with self.assertRaisesRegex(ValueError, "explicit one-use"):
+            owner.build("strata-fixture.exe", [], lazy=True)
+        self.assertTrue(owner.snapshot()["closed"])
+        with self.assertRaisesRegex(self.native.NativeStartError, "binding mismatch"):
+            owner.launch(owner.resource, "fixture", ["arbitrary"])
+        self.spawn.assert_not_called()
+        self.make_job.assert_not_called()
+
+    def test_constructor_deadline_retains_and_cleans_work_directory(self):
+        owner = self.owner("vision")
+        original = owner._remaining
+        calls = 0
+        def expire_during_aux_registration():
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise TimeoutError("fixture deadline after work directory creation")
+            return original()
+        owner._remaining = expire_during_aux_registration
+        with self.assertRaisesRegex(TimeoutError, "after work directory creation"):
+            self.vision(owner)
+        self.assertTrue(owner.snapshot()["closed"])
+        self.assertIsNotNone(owner.resource)
+        self.assertFalse(owner.resource.dir.exists())
         self.spawn.assert_not_called()
         self.make_job.assert_not_called()
 

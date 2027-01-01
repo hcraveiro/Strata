@@ -42,7 +42,8 @@ class NativeProcessOwner:
         self._eof = threading.Event()
         self._lines = queue.Queue(maxsize=256)
         self._lock = threading.RLock()
-        self._used = self._launch_used = self._ready = self._closed = False
+        self._used = self._launch_used = self._aux_owned = self._ready_read = False
+        self._ready = self._closed = False
 
     def _remaining(self):
         left = self.deadline - time.monotonic()
@@ -75,16 +76,29 @@ class NativeProcessOwner:
                 raise
 
     def bind(self, resource, role):
-        if not self._used or self.resource is not resource or role != self.role or self._launch_used:
-            raise NativeStartError("native owner binding mismatch")
-        self._remaining()
+        with self._lock:
+            if (not self._used or self._closed or self.resource is not resource
+                    or role != self.role or self._launch_used):
+                raise NativeStartError("native owner binding mismatch")
+            self._remaining()
 
     def own_aux(self, resource, *, log=None, directory=None):
-        self.bind(resource, self.role)
-        self._log, self._directory = log, directory
+        # Retain constructor-created resources before checking the deadline:
+        # a timeout here must not leak an open log or fresh work directory.
+        with self._lock:
+            if (not self._used or self._closed or self.resource is not resource
+                    or self._launch_used or self._aux_owned):
+                raise NativeStartError("native auxiliary ownership mismatch")
+            self._aux_owned = True
+            self._log, self._directory = log, directory
+            self._remaining()
 
     def launch(self, resource, what, argv, **kwargs):
         """Launch through server.popen and the existing strict lifeline."""
+        with self._lock:
+            return self._launch_locked(resource, what, argv, **kwargs)
+
+    def _launch_locked(self, resource, what, argv, **kwargs):
         from .server import popen
 
         self.bind(resource, self.role)
@@ -133,36 +147,43 @@ class NativeProcessOwner:
             raise NativeStartError("native startup channel unavailable")
 
     def read_ready(self, resource, on_info=None):
-        """Only the bounded startup subset; no unbounded legacy ready wait."""
-        while True:
-            self._check(resource)
-            try:
-                line = self._lines.get(timeout=min(0.1, self._remaining()))
-            except queue.Empty:
-                continue
-            self._check(resource)
-            if line is None or line.startswith(("ERR", "FATAL")):
-                raise NativeStartError("native startup failed")
-            if line.startswith("INFO ") and on_info is not None:
-                on_info(line)
-            if line.startswith("READY"):
-                words = line.split()
-                if (len(words) < 2 or words[0] != "READY" or not words[1].isascii()
-                        or not words[1].isdigit() or not 0 < int(words[1]) <= 2**31 - 1):
-                    raise NativeStartError("invalid native READY")
-                return words
+        """Consume the bounded startup channel once; never share its queue reader."""
+        with self._lock:
+            if self._ready_read or self._ready or self._closed:
+                raise NativeStartError("native READY channel is one-use")
+            self._ready_read = True
+            while True:
+                self._check(resource)
+                try:
+                    line = self._lines.get(timeout=min(0.1, self._remaining()))
+                except queue.Empty:
+                    continue
+                self._check(resource)
+                if line is None or line.startswith(("ERR", "FATAL")):
+                    raise NativeStartError("native startup failed")
+                if line.startswith("INFO ") and on_info is not None:
+                    on_info(line)
+                if line.startswith("READY"):
+                    words = line.split()
+                    if (len(words) < 2 or words[0] != "READY" or not words[1].isascii()
+                            or not words[1].isdigit() or not 0 < int(words[1]) <= 2**31 - 1):
+                        raise NativeStartError("invalid native READY")
+                    return words
 
     def confirm_ready(self, resource):
-        self._check(resource)
-        if resource.gen != self.generation or self._reader is None or not self._reader.is_alive():
-            raise NativeStartError("native generation/pump ownership mismatch")
-        info = self.job.snapshot()
-        if (info.role != self.role or info.root_pid != self.proc.pid
-                or info.root_exit_code is not None or not info.assigned or not info.resumed
-                or info.closed or info.active_processes is None or info.active_processes < 1):
-            raise NativeStartError("native job membership not confirmed")
-        self._check(resource)
-        self._ready = True
+        with self._lock:
+            if not self._ready_read or self._ready or self._closed:
+                raise NativeStartError("native READY confirmation is one-use")
+            self._check(resource)
+            if resource.gen != self.generation or self._reader is None or not self._reader.is_alive():
+                raise NativeStartError("native generation/pump ownership mismatch")
+            info = self.job.snapshot()
+            if (info.role != self.role or info.root_pid != self.proc.pid
+                    or info.root_exit_code is not None or not info.assigned or not info.resumed
+                    or info.closed or info.active_processes is None or info.active_processes < 1):
+                raise NativeStartError("native job membership not confirmed")
+            self._check(resource)
+            self._ready = True
 
     def snapshot(self):
         """Diagnostic observation, not lifecycle release evidence."""
