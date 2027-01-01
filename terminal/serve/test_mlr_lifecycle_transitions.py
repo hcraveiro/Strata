@@ -655,5 +655,138 @@ class NativeProtocolFixtureTests(unittest.TestCase):
         self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n", "STOP\n"))
 
 
+class OwnedPipeFixtureTests(unittest.TestCase):
+    # The coordinator's engine lifecycle observations remain simulated.
+    # Only the fixed direct child and its OS pipes are real in these tests.
+    setUp = StrictTransitionTests.setUp
+    scope = StrictTransitionTests.scope
+    observe = StrictTransitionTests.observe
+    recovery_evidence = StrictTransitionTests.recovery_evidence
+    recover = StrictTransitionTests.recover
+    unlocked = StrictTransitionTests.unlocked
+    loaded = StrictTransitionTests.loaded
+    assert_terminal = NativeProtocolFixtureTests.assert_terminal
+    assert_uncertain = NativeProtocolFixtureTests.assert_uncertain
+
+    def exchange(self, gen_lines, stop_lines=(), *, mode="normal", ids=(1, 2, 3)):
+        from .lifecycle_pipe_fixture import OwnedPipeExchange
+        self.loaded()
+        admitted = self.path.admission.submit("pipe", 1, 30).admitted
+        self.assertIsNotNone(admitted)
+        exchange = OwnedPipeExchange(self.path, admitted, ids=ids, max_new=8,
+                                     gen_lines=gen_lines, stop_lines=stop_lines, mode=mode)
+        self.addCleanup(exchange.close)
+        return exchange
+
+    def assert_reaped(self, exchange, *, forced=False, returncode=None):
+        info = exchange.snapshot()
+        self.assertIsNotNone(info["pid"])
+        self.assertTrue(info["reaped"])
+        self.assertTrue(info["cleaned"])
+        self.assertIs(info["forced"], forced)
+        self.assertFalse(info["reader_alive"])
+        self.assertFalse(info["writer_alive"])
+        self.assertIsNotNone(info["returncode"])
+        self.assertEqual(exchange._child.poll(), info["returncode"])
+        self.assertTrue(exchange._stdin.closed)
+        self.assertTrue(exchange._stdout.closed)
+        if returncode is not None:
+            self.assertEqual(info["returncode"], returncode)
+        exchange.close()
+
+    def test_real_pipes_done_eof_and_exact_child_reaped_before_report(self):
+        exchange = self.exchange(("PP 3 3", "T 7", "T 8", "DONE 2 3 1.0 2.0 stop"))
+        complete = self.path.admission.complete
+        def verify_before_report(*args, **kwargs):
+            self.assert_reaped_state(exchange)
+            return complete(*args, **kwargs)
+        with patch.object(self.path.admission, "complete", side_effect=verify_before_report):
+            outcome = exchange.run(30, timeout=5.0)
+        self.assert_terminal(exchange, outcome, finish="stop")
+        self.assertEqual(outcome.tokens, (7, 8))
+        self.assertTrue(exchange.snapshot()["eof"])
+        self.assert_reaped(exchange, returncode=0)
+        from .lifecycle_protocol import ProtocolUncertain
+        with self.assertRaisesRegex(ProtocolUncertain, "one-use"):
+            exchange.run(30)
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n",))
+
+    def assert_reaped_state(self, exchange):
+        # This assertion runs inside the exchange owner; do not call close().
+        info = exchange.snapshot()
+        self.assertTrue(info["reaped"])
+        self.assertTrue(info["cleaned"])
+        self.assertTrue(info["eof"])
+        self.assertFalse(info["reader_alive"])
+        self.assertFalse(info["writer_alive"])
+        self.assertEqual(info["returncode"], 0)
+
+    def test_real_stop_is_flushed_and_child_exits_after_drain(self):
+        exchange = self.exchange(("T 7", "T 8"), ("DONE 2 3 1.0 2.0 stopped",))
+        outcome = exchange.run(30, timeout=5.0, stop_after=1)
+        self.assert_terminal(exchange, outcome, finish="cancel", stopped=True)
+        self.assertEqual(outcome.tokens, (7,))
+        self.assertEqual(outcome.done.generated, 2)
+        self.assert_reaped(exchange, returncode=0)
+
+    def test_real_pipe_eof_without_done_retains_uncertainty(self):
+        exchange = self.exchange(("T 7",), (None,))
+        outcome = exchange.run(30, timeout=5.0, stop_after=1)
+        self.assert_uncertain(outcome)
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n", "STOP\n"))
+        # EOF can be observed just before the process actually exits;
+        # cleanup may legitimately kill that still-owned child.
+        self.assert_reaped(exchange, forced=exchange.snapshot()["forced"])
+
+    def test_done_then_nonzero_child_exit_retains_uncertainty(self):
+        exchange = self.exchange(("T 7", "DONE 1 3 1.0 2.0 stop"), mode="bad_exit")
+        self.assert_uncertain(exchange.run(30, timeout=5.0))
+        self.assert_reaped(exchange, returncode=4)
+
+    def test_done_then_trailing_pipe_data_retains_uncertainty(self):
+        exchange = self.exchange(("T 7", "DONE 1 3 1.0 2.0 stop", "T 8"))
+        self.assert_uncertain(exchange.run(30, timeout=5.0))
+        self.assert_reaped(exchange, returncode=0)
+
+    def test_done_without_child_exit_is_not_terminal_evidence(self):
+        exchange = self.exchange(("T 7", "DONE 1 3 1.0 2.0 stop"), mode="stall")
+        self.assert_uncertain(exchange.run(30, timeout=2.0))
+        self.assert_reaped(exchange, forced=True)
+        self.assertNotEqual(exchange.snapshot()["returncode"], 0)
+
+    def test_unresponsive_stdin_has_bounded_cleanup(self):
+        # Large enough to exercise pipe backpressure on small OS buffers.
+        # If the OS accepts all bytes, the bounded read still expires.
+        exchange = self.exchange((), mode="no_read", ids=(999,) * 4096)
+        self.assert_uncertain(exchange.run(30, timeout=2.0))
+        self.assertEqual(len(exchange.commands), 1)
+        self.assert_reaped(exchange, forced=True)
+
+    def test_replaced_engine_facade_cannot_redirect_stop(self):
+        exchange = self.exchange(("T 7",), ("DONE 1 3 1.0 2.0 stopped",))
+        successor = SimpleNamespace(stdin=Mock())
+        def replace(_):
+            exchange.engine.proc = successor
+            exchange.engine.gen += 1
+        self.assert_uncertain(exchange.run(30, timeout=5.0, stop_after=1, on_token=replace))
+        successor.stdin.write.assert_not_called()
+        successor.stdin.flush.assert_not_called()
+        self.assertEqual(exchange.commands, ("GEN 8 1,2,3\n",))
+        self.assert_reaped(exchange, forced=True)
+
+    def test_claim_refusal_does_not_spawn_fixture_child(self):
+        from .lifecycle_protocol import ProtocolUncertain
+        exchange = self.exchange(("DONE 0 3 1.0 2.0 stop",))
+        self.path.transition(Transition.LOCK)
+        with patch("serve.lifecycle_pipe_fixture.subprocess.Popen") as spawn:
+            with self.assertRaisesRegex(ProtocolUncertain, "invocation refused"):
+                exchange.run(30, timeout=5.0)
+            spawn.assert_not_called()
+        self.assertEqual(exchange.commands, ())
+        self.assertIsNone(exchange.snapshot()["pid"])
+        self.assertTrue(exchange.snapshot()["cleaned"])
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
