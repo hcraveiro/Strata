@@ -1053,6 +1053,7 @@ class NativeConstructorOwnershipTests(unittest.TestCase):
         root = SimpleNamespace(pid=100 + len(self.jobs), stdin=Mock(), stdout=Mock(),
                                poll=Mock(return_value=None), returncode=None)
         root.stdout.readline.side_effect = lambda size: lines.get(timeout=10)
+        root.fixture_lines = lines
         def finish(code):
             if root.poll() is None:
                 root.returncode = code
@@ -1562,6 +1563,248 @@ class NativeEffectBindingTests(unittest.TestCase):
         self.assertIs(outcome.reports[0].completion.code, self.code.UNCERTAIN)
         self.assert_unknown()
         self.assertEqual(self.spawn.call_count, 2)
+
+
+class NativeRequestDispatchTests(unittest.TestCase):
+    # Reuse R7D/R7E's actual constructors and portable job/process stubs.
+    # No new native binary, model or GPU is started.
+    job = NativeConstructorOwnershipTests.job
+    popen = NativeConstructorOwnershipTests.popen
+    scope = StrictTransitionTests.scope
+    recovery_evidence = StrictTransitionTests.recovery_evidence
+    recover = StrictTransitionTests.recover
+    unlocked = StrictTransitionTests.unlocked
+    make_path = NativeEffectBindingTests.make_path
+    clean_fixture_owners = NativeEffectBindingTests.clean_fixture_owners
+    observe = NativeEffectBindingTests.observe
+    load = NativeEffectBindingTests.load
+    assert_unknown = NativeEffectBindingTests.assert_unknown
+
+    def setUp(self):
+        NativeEffectBindingTests.setUp(self)
+        self.start_lines = ("INFO engine=strata-q4-lite-serve-0\n", "READY 4096 stop\n")
+        self.make_path()
+        self.load()
+        self.owner = self.backend._scopes["engine"].owner
+        self.root = self.owner.proc
+        self.original_write = self.root.stdin.write.side_effect
+
+    def admit(self, ticket_id="native", deadline=30.0):
+        decision = self.path.admission.submit(ticket_id, 1, deadline)
+        self.assertIs(decision.result.code, self.code.OK)
+        self.assertIsNotNone(decision.admitted)
+        return decision.admitted
+
+    def emit(self, *lines):
+        for line in lines:
+            self.root.fixture_lines.put_nowait(line)
+
+    def write_replies(self, lines):
+        def write(line):
+            if line == "QUIT\n":
+                return self.original_write(line)
+            self.assertEqual(line, "GEN 8 1,2,3\n")
+            self.emit(*lines)
+            return len(line)
+        self.root.stdin.write.side_effect = write
+
+    def run_request(self, admitted, timeout=5.0):
+        return self.backend.run_inference(self.path._coordinator, admitted,
+                                          ids=(1, 2, 3), max_new=8, timeout=timeout)
+
+    def assert_uncertain_request(self, outcome):
+        self.assertIsNone(outcome.done)
+        self.assertIsNotNone(outcome.error)
+        self.assertIs(outcome.report.code, self.code.UNCERTAIN)
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assert_unknown()
+        self.assertFalse(self.owner.snapshot()["ready"])
+
+    def test_native_gen_done_completes_request_not_resident_process(self):
+        admitted = self.admit()
+        self.write_replies(("PP 3 3 1 3000.0\n", "T 7\n", "T 8\n",
+                            "STAT decode_tps=5.0 prefill_tps=3000.0\n",
+                            "SPEC rounds=1 tokens=2 width=2 forced=0\n",
+                            "SPEC2 depth=1/2,0/1\n",
+                            "DONE 2 3 1.0 2.0 stop 1 2 0 0 0\n"))
+        outcome = self.run_request(admitted)
+        self.assertIs(outcome.report.code, self.code.OK)
+        self.assertIsNone(outcome.error)
+        self.assertEqual(outcome.tokens, (7, 8))
+        self.assertEqual(outcome.done.admitted, admitted)
+        self.assertEqual(outcome.done.job_scope_id, self.backend._scopes["engine"].job_scope_id)
+        self.assertEqual(outcome.done.finish, "stop")
+        self.assertEqual(outcome.done.generated, 2)
+        self.assertFalse(outcome.done.stop_flushed)
+        self.assertEqual(self.path.snapshot()["active_native_invocations"], 0)
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+        self.assertIs(self.path.snapshot()["resource"], self.resource.OWNED)
+        self.assertTrue(self.owner.snapshot()["ready"])
+        self.assertIsNone(self.root.poll())
+        self.root.stdin.write.assert_called_once_with("GEN 8 1,2,3\n")
+        self.root.stdin.flush.assert_called_once()
+        # Untagged DONE is not a reusable channel boundary.
+        second = self.run_request(self.admit("second"))
+        self.assertIs(second.report.code, self.code.OK)
+        self.assertIsNone(second.done)
+        self.assertEqual(second.error, "native subset or first-turn limit")
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+        self.root.stdin.write.assert_called_once()
+        unload = self.path.dispatch(self.path.transition(Transition.UNLOAD))
+        self.assertIs(unload.reports[-1].completion.code, self.code.OK)
+        self.assertTrue(self.owner.snapshot()["closed"])
+
+    def test_native_cancel_sends_one_stop_and_requires_done(self):
+        admitted = self.admit()
+        def write(line):
+            if line == "GEN 8 1,2,3\n":
+                self.emit("T 7\n")
+                self.assertIs(self.path.admission.cancel(admitted.attempt).code, self.code.PENDING)
+            elif line == "STOP\n":
+                self.assertEqual(self.path.snapshot()["in_flight"], 1)
+                self.emit("T 8\n", "DONE 2 3 1.0 2.0 cancel 0 0 0 0 0\n")
+            else:
+                self.fail("unexpected write")
+            return len(line)
+        self.root.stdin.write.side_effect = write
+        outcome = self.run_request(admitted)
+        self.assertIs(outcome.report.code, self.code.OK)
+        self.assertEqual(outcome.done.finish, "cancel")
+        self.assertTrue(outcome.done.stop_flushed)
+        self.assertEqual(outcome.tokens, (7, 8))
+        self.assertEqual([x.args[0] for x in self.root.stdin.write.call_args_list],
+                         ["GEN 8 1,2,3\n", "STOP\n"])
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+        self.assertIsNone(self.root.poll())
+
+    def test_native_wrong_generation_and_preexisting_claim_refused(self):
+        admitted = self.admit()
+        wrong = replace(admitted, generation=admitted.generation + 1)
+        self.assertIs(self.run_request(wrong).report.code, self.code.STALE)
+        self.assertIs(self.path.admission.claim_inference(admitted).code, self.code.OK)
+        self.assertIs(self.run_request(admitted).report.code, self.code.CONFLICT)
+        self.root.stdin.write.assert_not_called()
+        self.assertFalse(self.backend._scopes["engine"].inference_used)
+        self.assertEqual(self.path.snapshot()["active_native_invocations"], 0)
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+
+    def test_native_hold_before_claim_never_writes_or_completes(self):
+        admitted = self.admit()
+        self.path.transition(Transition.LOCK)
+        self.assertIs(self.run_request(admitted).report.code, self.code.REFUSED)
+        self.root.stdin.write.assert_not_called()
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+
+    def test_native_stale_output_before_first_gen_fences(self):
+        self.owner._lines.put_nowait("DONE 0 3 1.0 2.0 stop 0 0 0 0 0\n")
+        self.assert_uncertain_request(self.run_request(self.admit()))
+        self.root.stdin.write.assert_not_called()
+
+    def test_native_invalid_done_counts_retain_admitted_capacity(self):
+        self.write_replies(("T 7\n", "DONE 2 3 1.0 2.0 stop 0 0 0 0 0\n"))
+        self.assert_uncertain_request(self.run_request(self.admit()))
+        self.root.stdin.write.assert_called_once()
+
+    def test_native_done_with_buffered_extra_output_is_uncertain(self):
+        def write(line):
+            for reply in ("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n",
+                          "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n"):
+                self.owner._lines.put_nowait(reply)
+            return len(line)
+        self.root.stdin.write.side_effect = write
+        self.assert_uncertain_request(self.run_request(self.admit()))
+
+    def test_native_ticket_deadline_is_not_extended_by_caller_timeout(self):
+        admitted = self.admit(deadline=11.0)
+        def flush():
+            self.now = 12.0
+        self.root.stdin.write.side_effect = len
+        self.root.stdin.flush.side_effect = flush
+        self.assert_uncertain_request(self.run_request(admitted, timeout=5.0))
+        self.root.stdin.write.assert_called_once_with("GEN 8 1,2,3\n")
+
+    def test_native_partial_write_failure_does_not_replay(self):
+        self.root.stdin.write.side_effect = [4, OSError("pipe failure")]
+        self.assert_uncertain_request(self.run_request(self.admit()))
+        self.assertEqual([x.args[0] for x in self.root.stdin.write.call_args_list],
+                         ["GEN 8 1,2,3\n", "8 1,2,3\n"])
+        self.root.stdin.flush.assert_not_called()
+
+    def test_native_process_replacement_cannot_redirect_stop(self):
+        admitted = self.admit()
+        successor = SimpleNamespace(stdin=Mock(), stdout=Mock(), poll=Mock(return_value=None))
+        def write(line):
+            self.owner.resource.proc = successor
+            self.path.admission.cancel(admitted.attempt)
+            return len(line)
+        self.root.stdin.write.side_effect = write
+        try:
+            self.assert_uncertain_request(self.run_request(admitted))
+            successor.stdin.write.assert_not_called()
+            successor.stdin.flush.assert_not_called()
+            self.root.stdin.write.assert_called_once_with("GEN 8 1,2,3\n")
+        finally:
+            self.owner.resource.proc = self.root
+
+    def test_native_blocked_writer_prevents_recovery_seal_until_drained(self):
+        entered, release = threading.Event(), threading.Event()
+        def blocked(line):
+            entered.set()
+            if not release.wait(5):
+                raise OSError("fixture writer wait expired")
+            return len(line)
+        self.root.stdin.write.side_effect = blocked
+        try:
+            outcome = self.run_request(self.admit(), timeout=1.0)
+            self.assertTrue(entered.is_set())
+            self.assert_uncertain_request(outcome)
+            self.assertTrue(self.owner._writer.is_alive())
+            self.assertEqual(self.path.snapshot()["active_native_invocations"], 1)
+            recovery_owner = self.path.begin_recovery()
+            with self.assertRaisesRegex(RuntimeError, "native inference invocations"):
+                self.path.seal_recovery(recovery_owner)
+            self.assertFalse(self.backend.drain_request_caller(self.path._coordinator))
+        finally:
+            release.set()
+            if self.owner._writer is not None:
+                self.owner._writer.join(5)
+                self.assertFalse(self.owner._writer.is_alive())
+        self.assertTrue(self.backend.drain_request_caller(self.path._coordinator))
+        self.assertEqual(self.path.snapshot()["active_native_invocations"], 0)
+        self.assertIsNotNone(self.path.seal_recovery(recovery_owner))
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assertIs(self.path.snapshot()["resource"], self.resource.UNKNOWN)
+
+    def test_native_missing_done_times_out_without_releasing_ticket(self):
+        self.write_replies(("T 7\n",))
+        outcome = self.run_request(self.admit(), timeout=1.0)
+        self.assert_uncertain_request(outcome)
+        self.assertEqual(outcome.tokens, (7,))
+        self.root.stdin.write.assert_called_once_with("GEN 8 1,2,3\n")
+        self.assertEqual(self.path.snapshot()["active_native_invocations"], 0)
+
+    def test_native_busy_backend_refuses_without_consuming_claim(self):
+        admitted = self.admit()
+        self.assertTrue(self.backend._lock.acquire(blocking=False))
+        try:
+            with self.assertRaisesRegex(RuntimeError, "already owned"):
+                self.run_request(admitted)
+        finally:
+            self.backend._lock.release()
+        self.root.stdin.write.assert_not_called()
+        self.assertEqual(self.path.snapshot()["active_native_invocations"], 0)
+        self.write_replies(("T 7\n", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0\n"))
+        self.assertIs(self.run_request(admitted).report.code, self.code.OK)
+
+    def test_native_unsupported_dialect_completes_only_local_nonstart(self):
+        self.owner.resource.info["engine"] = "other-dialect"
+        outcome = self.run_request(self.admit())
+        self.assertIs(outcome.report.code, self.code.OK)
+        self.assertIsNone(outcome.done)
+        self.assertEqual(outcome.error, "native subset or first-turn limit")
+        self.root.stdin.write.assert_not_called()
+        self.assertEqual(self.path.snapshot()["in_flight"], 0)
+        self.assertIs(self.path.snapshot()["resource"], self.resource.OWNED)
 
 
 if __name__ == "__main__":

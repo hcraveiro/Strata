@@ -184,6 +184,7 @@ class Result:
     execution_id: str | None = None
     cancellations: tuple[tuple[str, str], ...] = ()
     ticket_generation: int | None = None
+    invocation_deadline: float | None = None  # Only an exact invocation claim.
 
 
 @dataclass
@@ -264,6 +265,7 @@ class LifecycleCoordinator:
         self._invocations: dict[object, Effect] = {}
         self._invocation_grants: set[object] = set()
         self._invocation_dispatches: set[object] = set()
+        self._native_invocation: tuple[object, str, str, int] | None = None
         self._recovery_owner: object | None = None
         self._recovery_seal: object | None = None
         if residency is Residency.UNKNOWN:
@@ -346,6 +348,7 @@ class LifecycleCoordinator:
                 "managed_dispatch": self._managed_dispatch,
                 "physical_evidence_required": self._physical_evidence_required,
                 "active_invocations": len(self._invocations),
+                "active_native_invocations": int(self._native_invocation is not None),
                 "effect_recovery_closed": self._recovery_owner is not None,
             }
 
@@ -429,6 +432,8 @@ class LifecycleCoordinator:
                 raise RuntimeError("effect recovery owner mismatch")
             if self._invocations:
                 raise RuntimeError("effect invocations remain active")
+            if self._native_invocation is not None:
+                raise RuntimeError("native inference invocations remain active")
             if self._recovery_seal is None:
                 self._recovery_seal = object()
             return self._recovery_seal
@@ -752,8 +757,46 @@ class LifecycleCoordinator:
             if ticket.cancel_requested or not self._dispatch_allowed():
                 return self._result(ResultCode.REFUSED, "invocation fenced or expired", cancel_ticket_ids=cancel_ids)
             ticket.invocation_claimed = True
-            return self._result(ResultCode.OK, "exact invocation claimed", ticket_id=ticket_id,
-                                execution_id=execution_id, cancel_ticket_ids=cancel_ids)
+            return replace(self._result(ResultCode.OK, "exact invocation claimed", ticket_id=ticket_id,
+                                        execution_id=execution_id, cancel_ticket_ids=cancel_ids),
+                           invocation_deadline=ticket.deadline)
+
+    def begin_native_inference(self, ticket_id: str, *, execution_id: str, generation: int):
+        """Claim and register one native caller atomically, before any pipe I/O.
+
+        The token is caller accounting, not start or terminal evidence. A
+        blocked writer must keep it until local invocation quiescence.
+        """
+        with self._lock:
+            if self.limits.max_in_flight != 1 or self._native_invocation is not None:
+                return self._result(ResultCode.CONFLICT, "native caller is already owned"), None
+            result = self.claim_inference(ticket_id, execution_id=execution_id, generation=generation)
+            if result.code is not ResultCode.OK:
+                return result, None
+            token = object()
+            self._native_invocation = (token, ticket_id, execution_id, generation)
+            self._check()
+            return result, token
+
+    def end_native_inference(self, token: object) -> None:
+        """Trusted caller releases local accounting after its workers quiesce.
+
+        Does not release admitted capacity or establish physical completion.
+        If an admitted ticket still exists, retain it and fence recovery.
+        """
+        with self._lock:
+            record = self._native_invocation
+            if record is None or token is not record[0]:
+                raise RuntimeError("native invocation token mismatch")
+            self._native_invocation = None
+            _, ticket_id, execution_id, generation = record
+            ticket = self._active_tickets.get(ticket_id)
+            if (ticket is not None and ticket.execution_id == execution_id
+                    and ticket.generation == generation and ticket.state is TicketState.ADMITTED):
+                ticket.cancel_requested = True
+                self._mark_unknown_locked()
+            self._project_admission_locked()
+            self._check()
 
     def complete_ticket(self, ticket_id: str, *, execution_id: str, generation: int,
                         physical_finished: bool, success: bool, uncertain: bool = False,
@@ -1340,7 +1383,8 @@ class LifecycleCoordinator:
         """
         with self._lock:
             if self._managed_dispatch:
-                if (self._invocations or self._recovery_owner is None or self._recovery_seal is None
+                if (self._invocations or self._native_invocation is not None
+                        or self._recovery_owner is None or self._recovery_seal is None
                         or recovery_token is not self._recovery_seal or quiescence_proven is not True):
                     return self._result(ResultCode.REFUSED, "managed recovery requires a drained seal and external quiescence evidence")
             elif recovery_token is not None:
@@ -1485,7 +1529,7 @@ class LifecycleCoordinator:
         assert not self._physical_evidence_required or self._managed_dispatch
         assert set(self._physical_scopes).issubset({"engine", "vision"})
         if self._recovery_seal is not None:
-            assert self._recovery_owner is not None and not self._invocations
+            assert self._recovery_owner is not None and not self._invocations and self._native_invocation is None
         if self._recovery_owner is not None:
             assert self.admission is Admission.CLOSED
         if self.manual_hold:

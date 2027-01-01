@@ -1,8 +1,8 @@
 """Explicit Windows native startup/teardown ownership, inactive by default.
 
-This is the actual constructor path, not a mock protocol. It does not expose
-inference or publish coordinator physical evidence. A caller must first own
-the lifecycle effect; effect binding and resource verification are separate.
+This is the actual constructor path, not a mock protocol. It does not enable
+legacy inference or publish coordinator physical evidence. The explicit native
+request backend owns any request I/O; resource verification remains separate.
 The owner survives constructor failure and retains the private job on failure.
 """
 
@@ -217,9 +217,10 @@ class NativeProcessOwner:
             if self.job is not None and not self._job_closed:
                 root = self.job.root
                 if (graceful and was_ready and root is self.proc and root is not None
-                        and root.poll() is None and self._stdin is not None):
-                    # No inference is enabled in this increment. QUIT is a
-                    # startup-scope teardown, not an in-flight cancellation.
+                        and root.poll() is None and self._stdin is not None
+                        and (self._writer is None or not self._writer.is_alive())):
+                    # QUIT is scope teardown, not in-flight cancellation.
+                    # Never replace a blocked request writer.
                     def send_quit(pipe):
                         try:
                             pipe.write("QUIT\n")

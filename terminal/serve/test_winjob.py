@@ -222,6 +222,79 @@ class TestWinJob(unittest.TestCase):
         self.assertFalse(vision.snapshot()["reader_alive"])
         self.assertEqual(vision.job.snapshot().root_exit_code, 0)
 
+    def test_native_request_uses_owned_resident_pipe_without_process_exit(self):
+        from serve import lifeline, server
+        from serve.lifecycle import Limits, ResultCode, ResourceState
+        from serve.lifecycle_evidence import (OwnershipObservation, ProcessObservation,
+                                               RecoveryEvidence, ScopeObservation)
+        from serve.lifecycle_native_effects import NativeEffectBackend, NativeProbeResult
+        from serve.lifecycle_transitions import LifecycleTransitions, Transition
+        from unittest.mock import patch
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        real_popen = server.popen
+        script = (
+            "import sys\n"
+            "print('INFO engine=strata-q4-lite-serve-0', flush=True)\n"
+            "print('READY 4096 stop', flush=True)\n"
+            "if sys.stdin.readline() != 'GEN 8 1,2,3\\n': sys.exit(2)\n"
+            "print('PP 3 3 1 3000', flush=True)\n"
+            "print('T 7', flush=True)\n"
+            "print('DONE 1 3 1.0 2.0 stop 0 0 0 0 0', flush=True)\n"
+            "sys.exit(0 if sys.stdin.readline() == 'QUIT\\n' else 3)\n"
+        )
+
+        def spawn(what, argv, *, role, **kw):
+            self.assertEqual(role, "engine")
+            return real_popen(what, [python, "-I", "-S", "-u", "-c", script],
+                              role=role, **kw)
+
+        def probe(target):
+            # Simulated resource ownership, real pipe and job diagnostics.
+            ownership = (OwnershipObservation.OWNED if target.processes is ProcessObservation.READY
+                         else OwnershipObservation.RELEASED)
+            return NativeProbeResult(target, ScopeObservation(
+                target.resource, target.scope_identity, target.processes, ownership, True))
+
+        backend = NativeEffectBackend(engine_args=("strata-fixture.exe", []), probe=probe)
+        path = LifecycleTransitions(limits=Limits(4, 20), clock=time.monotonic, backend=backend)
+
+        def cleanup():
+            for scope in backend._scopes.values():
+                if scope.owner is not None:
+                    scope.owner.close(graceful=False)
+        self.addCleanup(cleanup)
+        recovery = path.begin_recovery()
+        seal = path.seal_recovery(recovery)
+        snap = path.snapshot()
+        evidence = RecoveryEvidence(snap["incarnation"], seal, snap["engine_generation"], tuple(
+            ScopeObservation(role, role + "-scope", ProcessObservation.TERMINATED,
+                             OwnershipObservation.RELEASED, True) for role in ("engine", "vision")))
+        self.assertIs(path.reconcile_unloaded(evidence, manual_hold=False).code, ResultCode.OK)
+        self.assertIs(path.transition(Transition.UNLOCK).code, ResultCode.OK)
+        with patch.object(server, "popen", side_effect=spawn), \
+                patch.object(lifeline.procs, "write_record", return_value=None):
+            reports = path.dispatch(path.transition(Transition.LOAD)).reports
+        self.assertIs(reports[-1].completion.code, ResultCode.OK)
+        owner = backend._scopes["engine"].owner
+        root = owner.proc
+        admitted = path.admission.submit("pipe", 1, time.monotonic() + 15).admitted
+        self.assertIsNotNone(admitted)
+        result = backend.run_inference(path._coordinator, admitted, ids=(1, 2, 3),
+                                       max_new=8, timeout=10)
+        self.assertIs(result.report.code, ResultCode.OK)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.tokens, (7,))
+        self.assertEqual(result.done.admitted, admitted)
+        self.assertIsNone(root.poll())
+        self.assertTrue(owner.snapshot()["ready"])
+        self.assertIs(path.snapshot()["resource"], ResourceState.OWNED)
+        self.assertEqual(path.snapshot()["in_flight"], 0)
+        self.assertIs(path.dispatch(path.transition(Transition.UNLOAD)).reports[-1].completion.code,
+                      ResultCode.OK)
+        self.assertEqual(root.poll(), 0)
+        self.assertTrue(owner.snapshot()["closed"])
+        self.assertFalse(owner.snapshot()["reader_alive"])
+
     def test_elsewhere_or_without_a_process_it_is_a_no_op(self):
         from serve.winjob import contain
         self.assertFalse(contain(None))

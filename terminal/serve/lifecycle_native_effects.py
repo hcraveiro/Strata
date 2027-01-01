@@ -3,8 +3,8 @@
 Inactive until explicitly composed with LifecycleTransitions. Constructor
 configuration and the independent resource probe are trusted internal inputs,
 not HTTP payloads. There is deliberately no default GPU/resource verifier.
-NativeProcessOwner still fences inference and encoding; this is lifecycle
-startup/teardown integration, not a live serving path.
+NativeProcessOwner still fences legacy inference and encoding. The explicit
+first-turn request method is not a live serving path.
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ class _Scope:
     root: object | None = None
     job_scope_id: str | None = None
     teardown_verified: bool = False
+    inference_used: bool = False
 
 
 class NativeEffectBackend:
@@ -101,6 +102,7 @@ class NativeEffectBackend:
         self._coordinator = None
         self._scopes: dict[str, _Scope] = {}
         self._cleanup_failed = False
+        self._request_caller = None
 
     def bind(self, coordinator):
         if (type(coordinator) is not LifecycleCoordinator
@@ -125,7 +127,47 @@ class NativeEffectBackend:
         finally:
             self._lock.release()
 
+    def run_inference(self, coordinator, admitted, *, ids, max_new, timeout=600.0):
+        """Explicit first-turn token request; not yet a Service/HTTP backend."""
+        from .lifecycle_native_request import _run_owned_request
+
+        if coordinator is not self._coordinator or self._coordinator is None:
+            raise RuntimeError("native request coordinator mismatch")
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("native effect backend already owned")
+        try:
+            return _run_owned_request(self, coordinator, admitted, ids=ids,
+                                      max_new=max_new, timeout=timeout)
+        finally:
+            self._lock.release()
+
+    def drain_request_caller(self, coordinator):
+        """Release retained local caller accounting only after its writer exits.
+
+        This does not close an owner, complete a ticket or prove native release.
+        A blocked writer keeps the coordinator recovery seal unavailable.
+        """
+        if coordinator is not self._coordinator or self._coordinator is None:
+            raise RuntimeError("native request coordinator mismatch")
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._request_caller is None:
+                return True
+            token, writer = self._request_caller
+            if writer is not None and writer.is_alive():
+                return False
+            if writer is not None and writer.ident is not None:
+                writer.join(0)
+            coordinator.end_native_inference(token)
+            self._request_caller = None
+            return True
+        finally:
+            self._lock.release()
+
     def _spawn(self, effect):
+        if self._request_caller is not None:
+            raise RuntimeError("previous native caller not drained")
         if effect.generation < 1:
             raise RuntimeError("native spawn requires a reconciled generation")
         if self._scopes and not all(
