@@ -2053,6 +2053,16 @@ class UnifiedNativeBoundaryTests(unittest.TestCase):
         self.assertIsNone(self.root.poll())
         self.spawn.assert_called_once()
 
+    def test_unified_first_turn_can_restore_full_persisted_prompt(self):
+        self.serve([("RESUME 3\n", "REUSED 3\n", "T 7\n",
+                     self.done(reuse=3, read=0))])
+        result = self.run_request(self.admit())
+        self.assertIs(result.report.code, self.code.OK)
+        self.assertEqual(result.done.reused, 3)
+        self.assertEqual(result.done.prompt_tokens, 3)
+        self.assertEqual(self.owner.resource.last["prompt_read"], 0)
+        self.assertIsNotNone(result.done.boundary_nonce)
+
     def test_unified_first_turn_can_restore_persisted_prefix(self):
         self.serve([("RESUME 1\n", "REUSED 1\n", "T 7\n",
                      self.done(reuse=1, read=2))])

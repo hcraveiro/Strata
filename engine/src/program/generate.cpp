@@ -22050,8 +22050,8 @@ int main(int argc, char** argv) {
         }
         // Only the audited Windows Q4-Lite single-device serial dialect.
         // Legacy clients ignore capability tokens and never send a fence.
-#if defined(_WIN32) && defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP)
-        const bool mlr_unified_v1 = o.batch == 0 && !multi_gpu && stages.empty() && o.peer_device < 0;
+#if defined(_WIN32) && defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
+        const bool mlr_unified_v1 = q4s_layout() && o.batch == 0 && !multi_gpu && stages.empty() && o.peer_device < 0;
 #else
         const bool mlr_unified_v1 = false;
 #endif

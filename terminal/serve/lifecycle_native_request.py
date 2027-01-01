@@ -194,8 +194,9 @@ class _OwnedRequest:
                 raise NativeRequestUncertain("unexpected native RESUME")
             self.resume = self._uint(fields[1])
             self.resume_seen = True
-            # Unified may restore a persistent checkpoint on its first turn.
-            if not (0 if self.unified else 1) <= self.resume < len(self.ids):
+            # Unified may restore a persistent checkpoint covering the full prompt.
+            upper_ok = self.resume <= len(self.ids) if self.unified else self.resume < len(self.ids)
+            if not (0 if self.unified else 1) <= self.resume or not upper_ok:
                 raise NativeRequestUncertain("invalid native RESUME")
         elif kind == "REUSED" and self.unified:
             if (not self.resume_seen or self.reused_seen or self.tokens or len(fields) != 2
