@@ -13,8 +13,8 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: '4575dccf5d88d4d5b512c67ab5e46ed69f59495f'
-  EXPECTED_MLR_TESTS: '350'
+  SOURCE_SHA: 'f0f7db079707f9781e8c25765a4d6d812c3e3126'
+  EXPECTED_MLR_TESTS: '363'
 
 jobs:
   linux:
@@ -404,6 +404,7 @@ jobs:
               "test_native_constructors_use_private_jobs_and_owned_pumps": "Required native constructor ownership test",
               "test_native_request_uses_owned_resident_pipe_without_process_exit": "Required resident native request pipe test",
               "test_native_reusable_boundary_preserves_resident_pipe": "Required reusable native boundary test",
+              "test_unified_native_boundary_preserves_resident_pipe": "Required unified native boundary test",
           }
           report = ET.parse(sys.argv[1])
           for name, label in required.items():
@@ -423,7 +424,7 @@ jobs:
           $target = Join-Path $env:RUNNER_TEMP 'strata-runtime-${{ github.run_id }}-${{ github.run_attempt }}-0'
           if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }
   windows_native:
-    name: Windows CUDA 13.0 SM86 standalone Q4-Lite compile
+    name: Windows CUDA 13.0 SM86 unified Q4-Lite compile
     needs: windows
     runs-on: [self-hosted, windows, x64, strata]
     if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
@@ -457,14 +458,14 @@ jobs:
         run: |
           $actual = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $actual -cne $env:SOURCE_SHA) { throw 'Source SHA mismatch' }
-      - name: Compile actual standalone Q4-Lite target
+      - name: Compile actual unified strata target
         run: |
           $ErrorActionPreference = 'Stop'
           $python = 'C:\ci-tools\strata-python\cpython-3.12.10-windows-x86_64-none\python.exe'
           @'
           import hashlib, os, pathlib, re, runpy, shutil, subprocess, sys
           root=pathlib.Path.cwd()
-          scratch=pathlib.Path(os.environ["RUNNER_TEMP"])/("strata-mlr-q4-native-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
+          scratch=pathlib.Path(os.environ["RUNNER_TEMP"])/("strata-mlr-unified-native-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
           scratch.mkdir(exist_ok=False)
           try:
               cuda=pathlib.Path(os.environ["ProgramFiles"])/"NVIDIA GPU Computing Toolkit"/"CUDA"/"v13.0"
@@ -495,27 +496,36 @@ jobs:
                   for line in log.read_text(encoding="utf-8",errors="replace").splitlines()[-100:]:
                       print(line.encode("ascii","backslashreplace").decode("ascii"),flush=True)
                   if rc!=0: raise SystemExit(1)
-              # q4_serve.hpp belongs to the standalone target, NOT the
-              # unified strata.exe target with STRATA_GEOMETRY=q4_lite.
-              run("configure",["cmake","-S","engine/src/q4lite","-B",str(build),"-G","Ninja",
-                  "-DCMAKE_BUILD_TYPE=Release","-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-                  "-DQ4LITE_CUDA_ARCH=86-real","-DQ4LITE_HIP=OFF","-DQ4LITE_BW_Q4=ON",
-                  "-DQ4LITE_VENDORED_ZSTD=ON","-DSTRATA_GEOMETRY=q4_lite",
-                  "-DCMAKE_CUDA_COMPILER="+nvcc.as_posix(),"-DCUDAToolkit_ROOT="+cuda.as_posix()],600)
+              run("configure",["cmake","-S","engine","--preset","cuda-compile","-B",str(build),"-DCMAKE_EXPORT_COMPILE_COMMANDS=ON","-DCMAKE_CUDA_ARCHITECTURES=86-real","-DSTRATA_GEOMETRY=q4_lite","-DSTRATA_EXPERIMENTAL_SM60=OFF","-DCMAKE_CUDA_COMPILER="+nvcc.as_posix(),"-DCUDAToolkit_ROOT="+cuda.as_posix()],600)
               cache=(build/"CMakeCache.txt").read_text(encoding="utf-8",errors="strict")
-              assert re.search(r"(?m)^STRATA_GEOMETRY:STRING=q4_lite$",cache)
-              assert re.search(r"(?m)^Q4LITE_CUDA_ARCH:STRING=86-real$",cache)
-              assert re.search(r"(?m)^Q4LITE_BW_Q4:BOOL=ON$",cache)
+              assert re.search(r"(?m)^STRATA_GEOMETRY:STRING=q4_lite$",cache), "Wrong model geometry"
+              assert re.search(r"(?m)^STRATA_GEOMETRY_FILE:FILEPATH=$",cache), "Unexpected external geometry override"
+              header=root/"engine"/"include"/"strata"/"core"/"geometries"/"q4_lite.hpp"
+              selected=build/"strata_geometry"/"strata"/"core"/"geometry_selected.hpp"
+              match=re.search(r'#include "([^"]+)"',selected.read_text(encoding="utf-8"))
+              assert match and pathlib.Path(match.group(1)).resolve()==header.resolve(), "Wrong selected geometry header"
+              geometry=header.read_text(encoding="utf-8")
+              for field,value in {"n_embd":2048,"n_layers":40,"n_ff":512,"n_expert":256,"n_expert_used":8}.items():
+                  assert re.search(r"\bg\."+field+r"\s*=\s*"+str(value)+r"\s*;",geometry), field
+              header_sha=hashlib.sha256(header.read_bytes()).hexdigest()
+              ninja=(build/"build.ninja").read_text(encoding="utf-8",errors="replace")
+              assert "strata_geometry" in ninja and "STRATA_WITH_LOOP=1" in ninja and "STRATA_Q4_OPT=1" in ninja, "Q4 Lite compilation contract missing"
+              print("MODEL_GEOMETRY=q4_lite hidden=2048 ff=512 layers=40 experts=256 top_k=8 header_sha256="+header_sha,flush=True)
+              # Require the production-relevant translation unit and Q4S
+              # compile guard, not just a successful build of another engine.
               import json
               commands=json.loads((build/"compile_commands.json").read_text(encoding="utf-8"))
-              main=root/"engine"/"src"/"q4lite"/"q4_main.cpp"
-              assert any((pathlib.Path(item["directory"])/item["file"]).resolve()==main.resolve() for item in commands), "Modified native serve path not in build"
-              print("EXACT_TARGET=strata-q4-lite STANDALONE_ONLY=1",flush=True)
-              run("build",["cmake","--build",str(build),"--target","strata-q4-lite","-j","1"],5400)
-              binary=build/"strata-q4-lite.exe"
+              main=root/"engine"/"src"/"program"/"generate.cpp"
+              entries=[item for item in commands if (pathlib.Path(item["directory"])/item["file"]).resolve()==main.resolve()]
+              assert entries,"Unified generate.cpp missing from compilation database"
+              assert any("STRATA_HAVE_Q4S=1" in item.get("command"," ".join(item.get("arguments",[])))
+                         and not re.search(r"(?:-D|/D)STRATA_USE_(?:HIP|SYCL)(?:=|\s|$)",item.get("command"," ".join(item.get("arguments",[])))) for item in entries),"Unified Q4S CUDA compile guard missing"
+              print("EXACT_TARGET=strata UNIFIED_ENGINE=1",flush=True)
+              run("build",["cmake","--build",str(build),"--target","strata","-j","1"],5400)
+              binary=build/"strata.exe"
               assert binary.is_file() and binary.stat().st_size>0
               payload=binary.read_bytes()
-              assert b"mlr_fence_v1" in payload and b"MLR_FENCED " in payload, "Native fence capability absent from linked executable"
+              assert b"mlr_fence_v1 mlr_unified_v1" in payload and b"MLR_FENCED " in payload, "Unified native fence capability absent from linked executable"
               print("SHA256",hashlib.sha256(payload).hexdigest(),flush=True)
               del payload
               elf=subprocess.check_output([str(obj),"--list-elf",str(binary)],env=env,text=True,errors="replace",timeout=120)
@@ -527,10 +537,11 @@ jobs:
               deps=subprocess.check_output([dumpbin,"/DEPENDENTS",str(binary)],env=env,text=True,errors="replace",timeout=120)
               print(deps.encode("ascii","backslashreplace").decode("ascii"),flush=True)
               assert not re.search(r"(?im)^\s*[^\r\n]*(?:ggml|mmq)[^\r\n]*\.dll\s*$",deps)
+              # Check the public candidate itself, not just its dynamic dependency list.
               subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--sources"], env=env, check=True, timeout=300)
               subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--nm", "", str(binary)], env=env, check=True, timeout=600)
               subprocess.run([sys.executable, str(root/"tools"/"check_no_mmq.py"), "--nm", "", "--cuobjdump", str(obj), "--tool-timeout", "600", str(binary)], env=env, check=True, timeout=660)
-              print("Standalone Q4-Lite CUDA13 SM86 native compile/link PASS (no GPU execution; not unified engine)",flush=True)
+              print("Unified strata.exe CUDA13 SM86 Q4-Lite compile/link PASS (no GPU execution)",flush=True)
           finally:
               shutil.rmtree(scratch)
           '@ | & $python -I -
@@ -538,5 +549,5 @@ jobs:
       - name: Clean build scratch
         if: always()
         run: |
-          $scratch = Join-Path $env:RUNNER_TEMP 'strata-mlr-q4-native-${{ github.run_id }}-${{ github.run_attempt }}'
+          $scratch = Join-Path $env:RUNNER_TEMP 'strata-mlr-unified-native-${{ github.run_id }}-${{ github.run_attempt }}'
           if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
