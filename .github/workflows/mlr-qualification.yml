@@ -13,8 +13,8 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: '26d2f443ca4c6791e8a6dcac9eefe769357730da'
-  EXPECTED_MLR_TESTS: '278'
+  SOURCE_SHA: '9bc5fb4b75eedd39ffd1bc4bc94bbcef95c9ee04'
+  EXPECTED_MLR_TESTS: '288'
 
 jobs:
   linux:
