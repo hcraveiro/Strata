@@ -961,13 +961,15 @@ inline void r9700_merge_2branch_tree32(int32_t root_tok,
             par1 = n_pool++;
             pool[par1] = {tok1, 0, 1, std::clamp(p1, 0.0f, 0.995f)};
         }
-        int map_sub[kMaxT];
-        for (int i = 0; i < kMaxT; ++i) map_sub[i] = -1;
+        // Keep the array bound local to the lambda for MSVC.
+        constexpr int sub_capacity = strata::spec::TreePlan16::kMaxT;
+        int map_sub[sub_capacity];
+        for (int i = 0; i < sub_capacity; ++i) map_sub[i] = -1;
         map_sub[0] = par1;
         for (int v = 1; v < sub.T && n_pool < kPoolMax; ++v) {
             if (sub.reach[v] <= 1e-5f) continue;
             const int sp = sub.parent[v];
-            if (sp < 0 || sp >= kMaxT || map_sub[sp] < 0) continue;
+            if (sp < 0 || sp >= sub_capacity || map_sub[sp] < 0) continue;
             const int pid = map_sub[sp];
             const float rr = std::clamp(p1 * sub.reach[v], 0.0f, 0.995f);
             if (rr <= 1e-5f) continue;
@@ -1051,13 +1053,15 @@ inline void r9700_merge_2branch_d2_tree32(int32_t root_tok,
             if (pool[i].src_par == idA && pool[i].tok == tok2) { par2 = i; if (r2 > pool[i].reach) pool[i].reach = r2; break; }
         }
         if (par2 < 0) { par2 = n_pool++; pool[par2] = {tok2, idA, 2, r2}; }
-        int map_sub[kMaxT];
-        for (int i = 0; i < kMaxT; ++i) map_sub[i] = -1;
+        // Keep the array bound local to the lambda for MSVC.
+        constexpr int sub_capacity = strata::spec::TreePlan16::kMaxT;
+        int map_sub[sub_capacity];
+        for (int i = 0; i < sub_capacity; ++i) map_sub[i] = -1;
         map_sub[0] = par2;
         for (int v = 1; v < sub.T && n_pool < kPoolMax; ++v) {
             if (sub.reach[v] <= 1e-5f) continue;
             const int sp = sub.parent[v];
-            if (sp < 0 || sp >= kMaxT || map_sub[sp] < 0) continue;
+            if (sp < 0 || sp >= sub_capacity || map_sub[sp] < 0) continue;
             const int pid = map_sub[sp];
             const float rr = std::clamp(r2 * sub.reach[v], 0.0f, 0.995f);
             if (rr <= 1e-5f) continue;
