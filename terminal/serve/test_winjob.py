@@ -320,8 +320,8 @@ class TestWinJob(unittest.TestCase):
                 if scope.owner is not None:
                     scope.owner.close(graceful=False)
         self.addCleanup(cleanup)
-        recovery = path.begin_recovery()
-        seal = path.seal_recovery(recovery)
+        startup_recovery_owner = path.begin_recovery()
+        seal = path.seal_recovery(startup_recovery_owner)
         snap = path.snapshot()
         evidence = RecoveryEvidence(snap["incarnation"], seal, snap["engine_generation"], tuple(
             ScopeObservation(role, role + "-scope", ProcessObservation.TERMINATED,
