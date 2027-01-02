@@ -104,6 +104,7 @@ class NativeEffectBackend:
         self._scopes: dict[str, _Scope] = {}
         self._cleanup_failed = False
         self._request_caller = None
+        self._native_recovery_owner = None
 
     def bind(self, coordinator):
         if (type(coordinator) is not LifecycleCoordinator
@@ -168,9 +169,30 @@ class NativeEffectBackend:
         finally:
             self._lock.release()
 
+    def recover_unloaded(self, path, *, probe, timeout=30.0):
+        """Explicit recovery of fully captured uncertain scopes; no automatic retry.
+
+        The independent recovery probe is mandatory. The caller must not use
+        the generic external recovery API concurrently with this owned path.
+        """
+        from .lifecycle_native_recovery import _recover_owned_unloaded
+        from .lifecycle_transitions import LifecycleTransitions
+
+        if (type(path) is not LifecycleTransitions or self._coordinator is None
+                or path._coordinator is not self._coordinator):
+            raise RuntimeError("native recovery coordinator mismatch")
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("native effect backend already owned")
+        try:
+            return _recover_owned_unloaded(self, path, probe=probe, timeout=timeout)
+        finally:
+            self._lock.release()
+
     def _spawn(self, effect):
         if self._request_caller is not None:
             raise RuntimeError("previous native caller not drained")
+        if self._native_recovery_owner is not None:
+            raise RuntimeError("previous native recovery not drained")
         if effect.generation < 1:
             raise RuntimeError("native spawn requires a reconciled generation")
         if self._scopes and not all(

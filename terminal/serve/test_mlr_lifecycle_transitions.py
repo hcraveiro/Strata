@@ -2133,5 +2133,243 @@ class UnifiedNativeBoundaryTests(unittest.TestCase):
         self.assertEqual(self.owner.resource.info["engine"], "0.1.96")
 
 
+class NativeRecoveryTests(unittest.TestCase):
+    job = NativeEffectBindingTests.job
+    popen = NativeEffectBindingTests.popen
+    scope = NativeEffectBindingTests.scope
+    recovery_evidence = NativeEffectBindingTests.recovery_evidence
+    recover = NativeEffectBindingTests.recover
+    unlocked = NativeEffectBindingTests.unlocked
+    make_path = NativeEffectBindingTests.make_path
+    clean_fixture_owners = NativeEffectBindingTests.clean_fixture_owners
+    observe = NativeEffectBindingTests.observe
+    load = NativeEffectBindingTests.load
+    assert_unknown = NativeEffectBindingTests.assert_unknown
+    admit = NativeRequestDispatchTests.admit
+    emit = NativeRequestDispatchTests.emit
+    write_replies = NativeRequestDispatchTests.write_replies
+    run_request = NativeRequestDispatchTests.run_request
+    assert_uncertain_request = NativeRequestDispatchTests.assert_uncertain_request
+
+    def setUp(self):
+        NativeEffectBindingTests.setUp(self)
+        self.start_lines = ("INFO engine=strata-q4-lite-serve-0\n", "READY 4096 stop\n")
+        self.recovery_probe = Mock(side_effect=self.observe_recovery)
+
+    def start(self, *, vision=False):
+        self.make_path(vision=vision)
+        self.load()
+        self.owner = self.backend._scopes["engine"].owner
+        self.root = self.owner.proc
+        self.original_write = self.root.stdin.write.side_effect
+
+    def uncertain_request(self):
+        self.start()
+        self.write_replies(("T 7\n", "DONE 2 3 1.0 2.0 stop 0 0 0 0 0\n"))
+        ticket = self.admit()
+        self.assert_uncertain_request(self.run_request(ticket))
+        return ticket
+
+    def observe_recovery(self, target, **changes):
+        from .lifecycle_native_recovery import NativeRecoveryProbeResult
+        observation = self.observation(target.resource, target.scope_identity, target.processes,
+                                       self.ownership.RELEASED, True)
+        return NativeRecoveryProbeResult(target, replace(observation, **changes))
+
+    def recover_native(self, timeout=5.0):
+        return self.backend.recover_unloaded(self.path, probe=self.recovery_probe, timeout=timeout)
+
+    def test_exact_uncertain_attempt_recovered_without_logical_success(self):
+        from .lifecycle import TicketState
+        ticket = self.uncertain_request()
+        generation = self.path.snapshot()["engine_generation"]
+        report = self.recover_native()
+        self.assertIs(report.code, self.code.OK)
+        self.assertFalse(report.effects)
+        snap = self.path.snapshot()
+        self.assertEqual(snap["engine_generation"], generation + 1)
+        self.assertIs(snap["resource"], self.resource.NOT_OWNED)
+        self.assertTrue(snap["manual_hold"])
+        self.assertEqual(snap["in_flight"], 0)
+        self.assertFalse(snap["effect_recovery_closed"])
+        receipt = self.path._coordinator.tickets[ticket.attempt.ticket_id]
+        self.assertEqual(receipt.execution_id, ticket.attempt.execution_id)
+        self.assertEqual(receipt.generation, generation)
+        self.assertIs(receipt.state, TicketState.UNCERTAIN)
+        self.assertTrue(self.owner.snapshot()["closed"])
+        self.assertTrue(all(s.teardown_verified for s in self.backend._scopes.values()))
+        self.assertIsNone(self.backend._native_recovery_owner)
+        targets = [call.args[0] for call in self.recovery_probe.call_args_list]
+        self.assertEqual([x.processes for x in targets],
+                         [self.process.TERMINATED, self.process.NEVER_CREATED])
+        self.assertIs(targets[0].attempt, targets[1].attempt)
+        self.assertEqual(targets[0].checkpoint.admitted,
+                         ((ticket.attempt.ticket_id, ticket.attempt.execution_id, generation),))
+        self.root.stdin.write.assert_called_once_with("GEN 8 1,2,3\n")
+        self.spawn.assert_called_once()
+        self.orphans.assert_not_called()
+        self.assertIs(self.path.transition(Transition.UNLOCK).code, self.code.OK)
+        self.load()
+        self.assertEqual(self.spawn.call_count, 2)
+        self.assertIsNot(self.owner, self.backend._scopes["engine"].owner)
+
+    def test_recovery_requires_release_of_both_scopes(self):
+        self.start(vision=True)
+        self.probe.side_effect = lambda target: self.observe(target, ownership=self.ownership.UNKNOWN)
+        result = self.path.dispatch(self.path.transition(Transition.UNLOAD))
+        self.assertIs(result.reports[-1].completion.code, self.code.UNCERTAIN)
+        self.assert_unknown()
+        self.recovery_probe.side_effect = lambda target: self.observe_recovery(
+            target, ownership=self.ownership.UNKNOWN if target.resource == "vision" else self.ownership.RELEASED)
+        with self.assertRaisesRegex(RuntimeError, "independent full resource release"):
+            self.recover_native()
+        self.assert_unknown()
+        self.assertTrue(self.path.snapshot()["effect_recovery_closed"])
+        self.assertTrue(all(s.owner.snapshot()["closed"] for s in self.backend._scopes.values()))
+        self.assertFalse(any(s.teardown_verified for s in self.backend._scopes.values()))
+        self.assertEqual(self.spawn.call_count, 2)
+        self.recovery_probe.side_effect = self.observe_recovery
+        self.assertIs(self.recover_native().code, self.code.OK)
+
+    def test_process_termination_without_resource_evidence_keeps_ticket(self):
+        self.uncertain_request()
+        self.recovery_probe.side_effect = lambda target: self.observe_recovery(
+            target, ownership=self.ownership.UNKNOWN)
+        with self.assertRaisesRegex(RuntimeError, "independent full resource release"):
+            self.recover_native()
+        self.assertTrue(self.owner.snapshot()["closed"])
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assert_unknown()
+
+    def test_retry_cannot_reuse_probe_response_from_previous_attempt(self):
+        self.uncertain_request()
+        old = []
+        def reject_second(target):
+            result = self.observe_recovery(target)
+            old.append(result)
+            return result if target.resource == "engine" else None
+        self.recovery_probe.side_effect = reject_second
+        with self.assertRaisesRegex(RuntimeError, "probe target mismatch"):
+            self.recover_native()
+        self.recovery_probe.side_effect = lambda target: old[0]
+        with self.assertRaisesRegex(RuntimeError, "probe target mismatch"):
+            self.recover_native()
+        self.assert_unknown()
+        self.owner.job.terminate_and_wait.assert_called_once()
+        self.recovery_probe.side_effect = self.observe_recovery
+        self.assertIs(self.recover_native().code, self.code.OK)
+
+    def test_late_ticket_report_invalidates_recovery_seal(self):
+        ticket = self.uncertain_request()
+        def late(target):
+            self.path._coordinator.complete_ticket(
+                ticket.attempt.ticket_id, execution_id=ticket.attempt.execution_id,
+                generation=ticket.generation, physical_finished=False, success=False, uncertain=True)
+            return self.observe_recovery(target)
+        self.recovery_probe.side_effect = late
+        with self.assertRaisesRegex(RuntimeError, "checkpoint is no longer current"):
+            self.recover_native()
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assert_unknown()
+
+    def test_missing_captured_identity_refuses_before_cleanup(self):
+        self.uncertain_request()
+        scope = self.backend._scopes["engine"]
+        original = scope.root
+        scope.root = None
+        try:
+            with self.assertRaisesRegex(RuntimeError, "captured process identity mismatch"):
+                self.recover_native()
+            self.owner.job.terminate_and_wait.assert_not_called()
+            self.recovery_probe.assert_not_called()
+        finally:
+            scope.root = original
+        self.assert_unknown()
+
+    def test_replaced_scope_during_probe_cannot_reconcile(self):
+        self.uncertain_request()
+        scope = self.backend._scopes["vision"]
+        original = scope.identity
+        def replace_scope(target):
+            scope.identity = "replacement"
+            return self.observe_recovery(target)
+        self.recovery_probe.side_effect = replace_scope
+        try:
+            with self.assertRaisesRegex(RuntimeError, "scope replaced"):
+                self.recover_native()
+            self.assert_unknown()
+        finally:
+            scope.identity = original
+
+    def test_live_scope_cannot_enter_uncertain_recovery(self):
+        self.start()
+        with self.assertRaisesRegex(RuntimeError, "requires uncertainty"):
+            self.recover_native()
+        self.owner.job.terminate_and_wait.assert_not_called()
+        self.recovery_probe.assert_not_called()
+        self.assertTrue(self.owner.snapshot()["ready"])
+        self.assertFalse(self.path.snapshot()["effect_recovery_closed"])
+
+    def test_cleanup_failure_retains_exact_owner_and_never_probes_release(self):
+        self.uncertain_request()
+        terminate = self.owner.job.terminate_and_wait
+        original = terminate.side_effect
+        terminate.side_effect = OSError("fixture termination failure")
+        try:
+            with self.assertRaisesRegex(OSError, "fixture termination failure"):
+                self.recover_native()
+            self.assertTrue(self.backend._cleanup_failed)
+            self.recovery_probe.assert_not_called()
+            self.assertIs(self.backend._scopes["engine"].owner, self.owner)
+            self.assertEqual(self.path.snapshot()["in_flight"], 1)
+            self.assert_unknown()
+        finally:
+            terminate.side_effect = original
+        self.assertIs(self.recover_native().code, self.code.OK)
+        self.assertFalse(self.backend._cleanup_failed)
+
+    def test_late_probe_after_recovery_deadline_cannot_reconcile(self):
+        from . import lifecycle_native_recovery
+        self.uncertain_request()
+        original_clock = self.time.monotonic
+        offset = [0.0]
+        def late(target):
+            offset[0] = 100.0
+            return self.observe_recovery(target)
+        self.recovery_probe.side_effect = late
+        clock = SimpleNamespace(monotonic=lambda: original_clock() + offset[0])
+        with patch.object(lifecycle_native_recovery, "time", clock):
+            with self.assertRaisesRegex(TimeoutError, "native recovery deadline"):
+                self.recover_native()
+        self.assertEqual(self.path.snapshot()["in_flight"], 1)
+        self.assert_unknown()
+        self.recovery_probe.side_effect = self.observe_recovery
+        self.assertIs(self.recover_native().code, self.code.OK)
+
+    def test_retained_writer_refuses_recovery_without_termination(self):
+        self.start()
+        entered, release = threading.Event(), threading.Event()
+        def blocked(line):
+            entered.set()
+            if not release.wait(5):
+                raise OSError("fixture writer deadline")
+            return len(line)
+        self.root.stdin.write.side_effect = blocked
+        try:
+            self.assert_uncertain_request(self.run_request(self.admit(), timeout=1.0))
+            self.assertTrue(entered.is_set())
+            with self.assertRaisesRegex(RuntimeError, "caller must be drained"):
+                self.recover_native()
+            self.owner.job.terminate_and_wait.assert_not_called()
+            self.recovery_probe.assert_not_called()
+        finally:
+            release.set()
+            if self.owner._writer is not None:
+                self.owner._writer.join(5)
+                self.assertFalse(self.owner._writer.is_alive())
+        self.assertTrue(self.backend.drain_request_caller(self.path._coordinator))
+        self.assertIs(self.recover_native().code, self.code.OK)
+
+
 if __name__ == "__main__":
     unittest.main()

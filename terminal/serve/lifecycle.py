@@ -153,6 +153,17 @@ class TerminalTicketEvidence:
 
 
 @dataclass(frozen=True)
+class NativeRecoveryCheckpoint:
+    """Exact drained recovery boundary; this is not physical evidence."""
+
+    incarnation: str
+    seal: object
+    generation: int
+    scopes: tuple[tuple[str, str], ...]
+    admitted: tuple[tuple[str, str, int], ...]
+
+
+@dataclass(frozen=True)
 class Effect:
     """Reservation identity; ticket_ids contains execution IDs, not client IDs."""
 
@@ -437,6 +448,30 @@ class LifecycleCoordinator:
             if self._recovery_seal is None:
                 self._recovery_seal = object()
             return self._recovery_seal
+
+    def begin_native_recovery(self) -> object:
+        """Reserve recovery of retained uncertain native scopes, not a live drain."""
+        with self._lock:
+            if (not self._physical_evidence_required or not self._physical_unknown_locked()
+                    or self._invocations or self._native_invocation is not None):
+                raise RuntimeError("native recovery requires uncertainty and drained callers")
+            return self.begin_effect_recovery()
+
+    def native_recovery_checkpoint(self, owner: object, seal: object) -> NativeRecoveryCheckpoint:
+        """Read exact identities under the existing recovery seal without renewing it."""
+        with self._lock:
+            if (not self._physical_evidence_required or not self._physical_unknown_locked()
+                    or owner is None or owner is not self._recovery_owner
+                    or seal is None or seal is not self._recovery_seal
+                    or self._invocations or self._native_invocation is not None):
+                raise RuntimeError("native recovery checkpoint is no longer current")
+            return NativeRecoveryCheckpoint(
+                self.incarnation, seal, self.engine_generation,
+                tuple(sorted(self._physical_scopes.items())),
+                tuple(sorted((t.ticket_id, t.execution_id, t.generation)
+                             for t in self._active_tickets.values()
+                             if t.state is TicketState.ADMITTED)),
+            )
 
     def _invocation_allowed_locked(self, effect: Effect, token: object | None, *, committed=False) -> bool:
         if not self._managed_dispatch:

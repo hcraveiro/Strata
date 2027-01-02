@@ -231,7 +231,10 @@ class TestWinJob(unittest.TestCase):
     def test_unified_native_boundary_preserves_resident_pipe(self):
         self._exercise_native_request_pipe(reusable=True, unified=True)
 
-    def _exercise_native_request_pipe(self, *, reusable, unified=False):
+    def test_native_recovery_reaps_exact_owned_scope(self):
+        self._exercise_native_request_pipe(reusable=False, recovery=True)
+
+    def _exercise_native_request_pipe(self, *, reusable, unified=False, recovery=False):
         from serve import lifeline, server
         from serve.lifecycle import Limits, ResultCode, ResourceState
         from serve.lifecycle_evidence import (OwnershipObservation, ProcessObservation,
@@ -251,6 +254,18 @@ class TestWinJob(unittest.TestCase):
             "print('DONE 1 3 1.0 2.0 stop 0 0 0 0 0', flush=True)\n"
             "sys.exit(0 if sys.stdin.readline() == 'QUIT\\n' else 3)\n"
         )
+
+        if recovery:
+            script = (
+                "import sys\n"
+                "print('INFO engine=strata-q4-lite-serve-0', flush=True)\n"
+                "print('READY 4096 stop', flush=True)\n"
+                "if sys.stdin.readline() != 'GEN 8 1,2,3\\n': sys.exit(2)\n"
+                "print('T 7', flush=True)\n"
+                "print('DONE 2 3 1.0 2.0 stop 0 0 0 0 0', flush=True)\n"
+                "sys.stdin.readline()\n"
+                "sys.exit(3)\n"
+            )
 
         if reusable:
             script = (
@@ -323,6 +338,34 @@ class TestWinJob(unittest.TestCase):
         self.assertIsNotNone(admitted)
         result = backend.run_inference(path._coordinator, admitted, ids=(1, 2, 3),
                                        max_new=8, timeout=10)
+        if recovery:
+            from serve.lifecycle import TicketState
+            from serve.lifecycle_native_recovery import NativeRecoveryProbeResult
+            self.assertIs(result.report.code, ResultCode.UNCERTAIN)
+            self.assertIsNone(result.done)
+            self.assertIsNone(root.poll())
+            self.assertEqual(path.snapshot()["in_flight"], 1)
+            generation = path.snapshot()["engine_generation"]
+
+            def recovery_probe(target):
+                self.assertTrue(owner.snapshot()["closed"])
+                self.assertIsNotNone(root.poll())
+                self.assertEqual(path.snapshot()["in_flight"], 1)
+                return NativeRecoveryProbeResult(target, ScopeObservation(
+                    target.resource, target.scope_identity, target.processes,
+                    OwnershipObservation.RELEASED, True))
+
+            report = backend.recover_unloaded(path, probe=recovery_probe, timeout=15)
+            self.assertIs(report.code, ResultCode.OK)
+            self.assertEqual(path.snapshot()["engine_generation"], generation + 1)
+            self.assertIs(path.snapshot()["resource"], ResourceState.NOT_OWNED)
+            self.assertTrue(path.snapshot()["manual_hold"])
+            self.assertEqual(path.snapshot()["in_flight"], 0)
+            self.assertIs(path._coordinator.tickets["pipe"].state, TicketState.UNCERTAIN)
+            self.assertIsNotNone(root.poll())
+            self.assertTrue(owner.snapshot()["closed"])
+            self.assertFalse(owner.snapshot()["reader_alive"])
+            return
         self.assertIs(result.report.code, ResultCode.OK)
         self.assertIsNone(result.error)
         self.assertEqual(result.tokens, (7,))
