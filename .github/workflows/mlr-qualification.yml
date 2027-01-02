@@ -539,8 +539,64 @@ jobs:
               assert not re.search(r"(?im)^\s*[^\r\n]*(?:ggml|mmq)[^\r\n]*\.dll\s*$",deps)
               # Check the public candidate itself, not just its dynamic dependency list.
               subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--sources"], env=env, check=True, timeout=300)
-              subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--nm", "", str(binary)], env=env, check=True, timeout=600)
-              subprocess.run([sys.executable, str(root/"tools"/"check_no_mmq.py"), "--nm", "", "--cuobjdump", str(obj), "--tool-timeout", "600", str(binary)], env=env, check=True, timeout=660)
+              # Preserve both original binary guards. On a hit, capture enough
+              # evidence to distinguish a byte collision from an actual name.
+              ggml_rc=subprocess.run([sys.executable, str(root/"tools"/"check_no_ggml.py"), "--nm", "", str(binary)], env=env, timeout=600).returncode
+              print("GGML_BINARY_EXIT",ggml_rc,flush=True)
+              if ggml_rc==1:
+                  try:
+                      import struct
+                      scanner=runpy.run_path(str(root/"tools"/"check_no_ggml.py"))
+                      payload=binary.read_bytes()
+                      assert payload[:2]==b"MZ"
+                      pe=struct.unpack_from("<I",payload,0x3c)[0]
+                      assert payload[pe:pe+4]==b"PE\x00\x00"
+                      sections_count=struct.unpack_from("<H",payload,pe+6)[0]
+                      optional_size=struct.unpack_from("<H",payload,pe+20)[0]
+                      sections=[]
+                      for i in range(sections_count):
+                          pos=pe+24+optional_size+40*i
+                          name=payload[pos:pos+8].split(b"\0",1)[0].decode("ascii","backslashreplace")
+                          virtual_size,rva,size,offset=struct.unpack_from("<IIII",payload,pos+8)
+                          flags=struct.unpack_from("<I",payload,pos+36)[0]
+                          sections.append((name,rva,offset,size,flags))
+                      hits,mentions=scanner["classify"](scanner["byte_tokens"](payload),scanner["load_allowed"](None))
+                      print("GGML_DIAGNOSTICS binary_bytes",len(payload),"distinct_hits",len(hits),flush=True)
+                      count=0
+                      for match in scanner["TOKEN"].finditer(payload):
+                          token=match.group().decode("ascii","replace")
+                          if token not in hits: continue
+                          count+=1
+                          if count>20: continue
+                          start,end=match.span()
+                          section=next((entry for entry in sections if entry[2]<=start and end<=entry[2]+entry[3]),None)
+                          context=payload[max(0,start-24):min(len(payload),end+24)]
+                          print("GGML_HIT",repr(token[:160]),"file_offset",hex(start),"section",repr(section),
+                                "context_hex",context.hex(" "),"context_ascii",
+                                "".join(chr(v) if 32<=v<127 else "." for v in context),flush=True)
+                      print("GGML_HIT_OCCURRENCES",count,flush=True)
+                      del payload
+                      for token in hits[:10]:
+                          found=subprocess.run(["git","grep","-n","-F","-e",token,"--","engine","terminal","tools"],env=env,capture_output=True,text=True,errors="replace",timeout=60)
+                          print("GGML_SOURCE_LITERAL",repr(token[:160]),"git_grep_exit",found.returncode,flush=True)
+                          for line in found.stdout.splitlines()[:10]: print(line[:300].encode("ascii","backslashreplace").decode("ascii"),flush=True)
+                      # The raw-byte gate stays authoritative; these additional
+                      # observations can never turn its failure into success.
+                      for label,cmd in (
+                          ("PE_SYMBOLS",[dumpbin,"/SYMBOLS",str(binary)]),
+                          ("PE_EXPORTS",[dumpbin,"/EXPORTS",str(binary)]),
+                          ("CUDA_ELF_SYMBOLS",[str(obj),"--dump-elf-symbols",str(binary)])):
+                          result=subprocess.run(cmd,env=env,capture_output=True,text=True,errors="replace",timeout=120)
+                          tokens=scanner["byte_tokens"](result.stdout.encode("utf-8","replace"))
+                          observed,_=scanner["classify"](tokens,scanner["load_allowed"](None))
+                          print("GGML_DIAGNOSTIC",label,"exit",result.returncode,"lines",len(result.stdout.splitlines()),"hits",repr(observed[:20]),flush=True)
+                          if result.returncode: print(result.stderr[:500].encode("ascii","backslashreplace").decode("ascii"),flush=True)
+                  except Exception as exc:
+                      print("GGML_DIAGNOSTICS_INCOMPLETE",type(exc).__name__,str(exc)[:500],flush=True)
+              mmq_rc=subprocess.run([sys.executable, str(root/"tools"/"check_no_mmq.py"), "--nm", "", "--cuobjdump", str(obj), "--tool-timeout", "600", str(binary)], env=env, timeout=660).returncode
+              print("MMQ_BINARY_EXIT",mmq_rc,flush=True)
+              if ggml_rc or mmq_rc:
+                  raise SystemExit(1)
               print("Unified strata.exe CUDA13 SM86 Q4-Lite compile/link PASS (no GPU execution)",flush=True)
           finally:
               shutil.rmtree(scratch)
