@@ -2,6 +2,12 @@ name: MLR qualification (fork self-hosted)
 
 on:
   workflow_dispatch:
+    inputs:
+      native_build:
+        description: 'Repeat unified CUDA13 SM86 build (unchanged native source in R8A)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -13,8 +19,8 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: 'f0f7db079707f9781e8c25765a4d6d812c3e3126'
-  EXPECTED_MLR_TESTS: '363'
+  SOURCE_SHA: 'e43ff7c1adb0245b1aba85f76613de1f55cba864'
+  EXPECTED_MLR_TESTS: '374'
 
 jobs:
   linux:
@@ -60,6 +66,17 @@ jobs:
       - name: Verify checked-out SHA
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Verify native qualification carry-forward
+        if: ${{ !inputs.native_build }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The native compile exemption is valid only for this reviewed R8A SHA.
+          # A new source pin must re-evaluate the exact native build inputs.
+          test "$SOURCE_SHA" = "e43ff7c1adb0245b1aba85f76613de1f55cba864"
+          test "$(git rev-parse HEAD:engine)" = "f1d2efab99bd705970307ef18c22a9cb5ad675d3"
+          test "$(git rev-parse HEAD:tools)" = "c7c2b77562fd2c54fcd31d3c316fffd89c5ce867"
+          echo "Native source and release guard trees unchanged from R7H run 53284948720"
       - name: Q4-Lite native CPU fence contract
         shell: bash
         run: |
@@ -405,6 +422,7 @@ jobs:
               "test_native_request_uses_owned_resident_pipe_without_process_exit": "Required resident native request pipe test",
               "test_native_reusable_boundary_preserves_resident_pipe": "Required reusable native boundary test",
               "test_unified_native_boundary_preserves_resident_pipe": "Required unified native boundary test",
+              "test_native_recovery_reaps_exact_owned_scope": "Required native recovery scope test",
           }
           report = ET.parse(sys.argv[1])
           for name, label in required.items():
@@ -427,7 +445,7 @@ jobs:
     name: Windows CUDA 13.0 SM86 unified Q4-Lite compile
     needs: windows
     runs-on: [self-hosted, windows, x64, strata]
-    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted'
+    if: github.repository == 'hcraveiro/Strata' && github.event_name == 'workflow_dispatch' && github.actor == 'hcraveiro' && github.triggering_actor == 'hcraveiro' && github.ref == 'refs/heads/ci/self-hosted' && inputs.native_build
     timeout-minutes: 120
     defaults:
       run:
