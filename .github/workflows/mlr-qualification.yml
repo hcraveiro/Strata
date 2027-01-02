@@ -19,7 +19,7 @@ concurrency:
 env:
   CMAKE_BUILD_PARALLEL_LEVEL: '1'
   CTEST_PARALLEL_LEVEL: '2'
-  SOURCE_SHA: 'e43ff7c1adb0245b1aba85f76613de1f55cba864'
+  SOURCE_SHA: '066be2d08cac87ebf5024a9a2289ea7c5ac2bb37'
   EXPECTED_MLR_TESTS: '374'
 
 jobs:
@@ -73,7 +73,7 @@ jobs:
           set -euo pipefail
           # The native compile exemption is valid only for this reviewed R8A SHA.
           # A new source pin must re-evaluate the exact native build inputs.
-          test "$SOURCE_SHA" = "e43ff7c1adb0245b1aba85f76613de1f55cba864"
+          test "$SOURCE_SHA" = "066be2d08cac87ebf5024a9a2289ea7c5ac2bb37"
           test "$(git rev-parse HEAD:engine)" = "f1d2efab99bd705970307ef18c22a9cb5ad675d3"
           test "$(git rev-parse HEAD:tools)" = "c7c2b77562fd2c54fcd31d3c316fffd89c5ce867"
           echo "Native source and release guard trees unchanged from R7H run 53284948720"
@@ -369,6 +369,49 @@ jobs:
                   cases = list(ET.parse(xml).iter("testcase"))
                   if len(cases) != 2 or any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")):
                       sys.exit(1)
+          finally:
+              shutil.rmtree(scratch)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Mandatory Windows ownership and recovery preflight
+        shell: powershell
+        run: |
+          @'
+          import os, pathlib, runpy, shutil, sys, tempfile
+          import xml.etree.ElementTree as ET
+          root = pathlib.Path.cwd()
+          check = runpy.run_path(str(root / "tools" / "check"))
+          scratch = pathlib.Path(tempfile.mkdtemp(prefix="strata-native-preflight-", dir=os.environ["RUNNER_TEMP"]))
+          names = (
+              "test_private_lifeline_job_reaps_descendants_without_touching_other_scope",
+              "test_native_constructors_use_private_jobs_and_owned_pumps",
+              "test_native_request_uses_owned_resident_pipe_without_process_exit",
+              "test_native_reusable_boundary_preserves_resident_pipe",
+              "test_unified_native_boundary_preserves_resident_pipe",
+              "test_native_recovery_reaps_exact_owned_scope",
+          )
+          try:
+              ctx = check["Scratch"](str(scratch), True)
+              log = scratch / "native-preflight.log"
+              xml = scratch / "native-preflight.xml"
+              cmd = [sys.executable, "-m", "pytest", "-vv", "-p", "no:cacheprovider",
+                     "-o", "faulthandler_timeout=30", "--junitxml", str(xml)]
+              cmd.extend("serve/test_winjob.py::TestWinJob::" + name for name in names)
+              rc, seconds = check["run_cmd"](cmd, str(root / "terminal"), ctx.env(), 180, str(log))
+              print("Native ownership/recovery preflight exit:", rc, "seconds:", round(seconds, 1), flush=True)
+              if log.is_file():
+                  print(log.read_text(encoding="utf-8", errors="replace")[-16000:].encode("ascii", "backslashreplace").decode("ascii"))
+              if rc != 0 or not xml.is_file():
+                  sys.exit(1)
+              cases = list(ET.parse(xml).iter("testcase"))
+              if len(cases) != len(names):
+                  sys.exit("Unexpected native preflight testcase count")
+              for name in names:
+                  matched = [c for c in cases if c.get("name") == name and
+                             c.get("classname", "").endswith("test_winjob.TestWinJob")]
+                  if len(matched) != 1 or any(c.find(tag) is not None for c in matched for tag in ("failure", "error", "skipped")):
+                      sys.exit("Native preflight missing, duplicated, failed or skipped: " + name)
+                  print("Native preflight PASS:", name, flush=True)
           finally:
               shutil.rmtree(scratch)
           '@ | python -
